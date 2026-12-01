@@ -167,6 +167,17 @@
 #
 # CHANGELOG
 # ---------
+# 3.6a [2026-12-01] Fix queue item 1, Part 1: inactive players out of the
+#      depth chart. After the Sleeper merge, a chart row is kept only if the
+#      player passes the same roster test R/29 applies: on nflreadr's 2026
+#      roster with a team and not a Sleeper free agent (gsis match), or a
+#      Sleeper-only player admitted as a rookie (Sleeper years_exp == 0) or
+#      with a game this season. The week 13 chart carried Aaron Rodgers as PIT
+#      QB1 (nflreadr CUT, Sleeper no team) and Roethlisberger, Haskins and
+#      Thorson as QB3s (Sleeper-only, no 2026 game). See .r31_drop_inactive().
+#      Applied only with use_sleeper_overrides = TRUE (a present-day roster
+#      test would be survivorship bias on a holdout). No column change; schema
+#      tag unchanged.
 # 3.5  Rookie-QB1 rush fallback: no-history QB1s (e.g., rookies entering as
 #      starters) now get a college-tier rate instead of the v3.4 provisional
 #      median. Pool the QB's college rush/game (game-weighted, R/21 CFB panel,
@@ -893,6 +904,115 @@ SLEEPER_TO_NFLREADR_TEAM_MAP_R31 <- c(
 
 
 # ------------------------------------------------------------------------------
+# .r31_drop_inactive  [2026-12-01, fix queue item 1 Part 1]
+# ------------------------------------------------------------------------------
+#
+# WHAT WENT WRONG. The depth chart R/31 allocates from is nflreadr's last
+# complete preseason snapshot plus the Sleeper merge. Neither step asks whether
+# the player is still on a roster. The week 13 run carried Aaron Rodgers as
+# Pittsburgh's QB1 (nflreadr status CUT, Sleeper no team) and Ben
+# Roethlisberger, Dwayne Haskins and Clayton Thorson as QB3s (on Sleeper with a
+# team and status Active, absent from nflreadr's 2026 roster, no 2026 game).
+# R/29 already drops Rodgers, so Pittsburgh's QB1 was a player outside the pool.
+#
+# THE TEST mirrors R/29 (.merge_sleeper_roster + .integrate_sleeper_rookies +
+# .build_active_roster_filter), so the allocation universe and the projection
+# pool agree on who is active:
+#   keep if  on nflreadr's roster with a team AND not a Sleeper free agent
+#            (Sleeper row matched by gsis with no team)
+#   or       not on nflreadr's roster AND (Sleeper years_exp == 0 OR a game
+#            this season)
+# Played ids come from nflreadr::load_player_stats(season), all regular-season
+# weeks published. R/29 uses pbp through ytd_through; the difference is at most
+# a player whose first game is in the week being projected.
+#
+# FAILS OPEN, LOUDLY. If the roster cannot be loaded the chart is returned
+# unchanged with a console line saying so: an empty roster would otherwise
+# drop every player in the league.
+#
+# Ranks are re-compacted within team + position after the drop, the same way
+# .merge_sleeper_depth_overrides() does, so the next player up takes the slot.
+.r31_drop_inactive <- function(dc, season = SEASON_ALLOC) {
+
+  ros <- tryCatch(nflreadr::load_rosters(seasons = season),
+                  error = function(e) {
+                    message(glue("    Inactive check skipped: load_rosters({season}) ",
+                                 "failed: {e$message}"))
+                    NULL
+                  })
+  if (is.null(ros) || nrow(ros) == 0L || !all(c("gsis_id", "team") %in% names(ros))) {
+    message("    Inactive check skipped: no usable nflreadr roster. Chart unchanged.")
+    return(dc)
+  }
+  nfl_ids <- unique(ros$gsis_id[!is.na(ros$gsis_id) & !is.na(ros$team) &
+                                  nchar(ros$team) > 0])
+
+  sl <- tryCatch(get_all_sleeper_players(), error = function(e) NULL)
+  if (is.null(sl) || nrow(sl) == 0L) {
+    message("    Inactive check: Sleeper unavailable; free-agent and rookie ",
+            "tests use nflreadr only")
+    sl_fa_ids  <- character()
+    sl_rookies <- character()
+  } else {
+    sl_ids     <- sl$nfl_gsis_id
+    sl_fa_ids  <- unique(sl_ids[!is.na(sl_ids) & is.na(sl$team)])
+    yx <- if ("years_exp" %in% names(sl)) suppressWarnings(as.integer(sl$years_exp)) else NA_integer_
+    sl_rookies <- unique(sl_ids[!is.na(sl_ids) & dplyr::coalesce(yx == 0L, FALSE)])
+  }
+
+  ps <- tryCatch(nflreadr::load_player_stats(seasons = season),
+                 error = function(e) {
+                   message(glue("    load_player_stats({season}) failed: {e$message}; ",
+                                "played-this-season test uses no games"))
+                   NULL
+                 })
+  played <- character()
+  if (!is.null(ps) && nrow(ps) > 0L && "player_id" %in% names(ps)) {
+    if ("season_type" %in% names(ps)) ps <- ps[ps$season_type == "REG", , drop = FALSE]
+    played <- unique(stats::na.omit(ps$player_id))
+  }
+
+  # Name-recovered Sleeper rookies carry the nflreadr chart gsis (merge pass
+  # 2), so their Sleeper years_exp is looked up by that id where Sleeper has
+  # it and otherwise falls to the nflreadr roster test.
+  flagged <- dc %>%
+    dplyr::mutate(
+      on_nfl     = .data$nfl_gsis_id %in% nfl_ids,
+      sleeper_fa = .data$nfl_gsis_id %in% sl_fa_ids,
+      keep_reason = dplyr::case_when(
+        .data$on_nfl & !.data$sleeper_fa             ~ "nflreadr_roster",
+        .data$on_nfl & .data$sleeper_fa              ~ "drop_sleeper_free_agent",
+        .data$nfl_gsis_id %in% sl_rookies            ~ "sleeper_rookie",
+        .data$nfl_gsis_id %in% played                ~ "played_this_season",
+        TRUE                                         ~ "drop_not_on_roster"
+      )
+    )
+
+  dropped <- flagged %>% dplyr::filter(startsWith(.data$keep_reason, "drop_"))
+  kept    <- flagged %>%
+    dplyr::filter(!startsWith(.data$keep_reason, "drop_")) %>%
+    dplyr::select(-on_nfl, -sleeper_fa, -keep_reason) %>%
+    dplyr::group_by(.data$team, .data$position) %>%
+    dplyr::arrange(.data$depth_rank_raw, .data$player_name, .by_group = TRUE) %>%
+    dplyr::mutate(depth_rank_raw = dplyr::row_number()) %>%
+    dplyr::ungroup()
+
+  message(glue("    Inactive check: dropped {nrow(dropped)} of {nrow(dc)} chart rows ",
+               "({sum(dropped$keep_reason == 'drop_sleeper_free_agent')} Sleeper free agent, ",
+               "{sum(dropped$keep_reason == 'drop_not_on_roster')} not on a roster); ",
+               "{length(played)} player id(s) with a {season} game"))
+  if (nrow(dropped) > 0L) {
+    dropped <- dropped %>% dplyr::arrange(.data$position, .data$team, .data$depth_rank_raw)
+    for (i in seq_len(nrow(dropped))) {
+      message(glue("      {dropped$player_name[i]} | {dropped$position[i]} | ",
+                   "{dropped$team[i]} rank {dropped$depth_rank_raw[i]} | ",
+                   "{dropped$nfl_gsis_id[i]} | {sub('drop_', '', dropped$keep_reason[i])}"))
+    }
+  }
+  kept
+}
+
+# ------------------------------------------------------------------------------
 # .dc_resolve_cols / .dc_snapshot_complete
 # ------------------------------------------------------------------------------
 #
@@ -1319,6 +1439,8 @@ SLEEPER_TO_NFLREADR_TEAM_MAP_R31 <- c(
   # namespaced run from writing outside its namespace.
   if (isTRUE(use_sleeper_overrides)) {
     result <- .merge_sleeper_depth_overrides(result)
+    # [2026-12-01] Same roster test as R/29 (fix queue item 1, Part 1).
+    result <- .r31_drop_inactive(result, season = season)
   } else {
     message("    Sleeper depth chart overrides DISABLED (use_sleeper_overrides = FALSE)")
     # depth_was_missing is created by .merge_sleeper_depth_overrides() and is

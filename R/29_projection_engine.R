@@ -113,6 +113,38 @@
 #   data/season2_cache/s2_week15_fp_projections_cache_{season}.rds (24h TTL)
 #
 # SCHEMA TAG: s2_w15_v1
+#
+# CHANGE NOTE [2026-12-01] -- rookie season-to-date join
+# ------------------------------------------------------
+# The YTD and xFP joins matched priors$nfl_gsis_id to pbp player_id. Rookies
+# on the translation_capped_rookie path carry the non-standard R/28 prospect
+# id in nfl_gsis_id (e.g. JOH224817), never a real gsis, so every one of them
+# (74 on the week 13 run) silently joined to zero observed games and stayed on
+# a pure preseason projection all season. The id-less rk_ cohort failed the
+# same way. Fix: .r29_ytd_join_key() builds a separate join key, ytd_key, used
+# ONLY by the two season-to-date joins in update_projection_with_ytd(). Real
+# gsis ids pass through; every other row is recovered by unique normalized
+# name + position against the live roster, then against nflverse draft picks
+# for the prospect's draft year. Ambiguous names and any recovered gsis that
+# another prior already carries are refused, not guessed. nfl_gsis_id,
+# player_uid and every output column are unchanged. Off-season queue: fix the
+# root cause by regenerating R/28 with real gsis ids.
+#
+# CHANGE NOTE [2026-12-01] -- retired players out of the pool (fix queue item 1,
+# Part 1)
+# ------------------------------------------------------------------------------
+# .integrate_sleeper_rookies() added ANY Sleeper skill player with a team whose
+# id was missing from nflreadr's roster, stamped status "ACT". Sleeper still
+# lists some retired players with a team and status Active, so Ben
+# Roethlisberger (PIT), Dwayne Haskins (PIT) and Clayton Thorson (NYG) were in
+# the week 13 pool with no 2026 game, and Roethlisberger was Pittsburgh's top
+# projected QB (14.95). Rule now: a Sleeper-only candidate is admitted only if
+# Sleeper shows years_exp == 0 or he has a game this season (played_ids, built
+# in run_projection_engine() from pbp through ytd_through). Refusals are printed
+# by name, and the output stage prints a retired-suspect count (target 0).
+# Consequence: with no games played yet only rookies are admitted, so a veteran
+# signing nflreadr has not listed is refused until it does or he plays.
+# No output column changes.
 # ==============================================================================
 
 # ==============================================================================
@@ -1344,12 +1376,39 @@ SLEEPER_TO_NFLREADR_TEAM_MAP <- c(
 #'
 #' @param roster Tibble from .merge_sleeper_roster() (post-merge nflreadr
 #'   roster).
+#' ADMISSION RULE [2026-12-01, fix queue item 1 Part 1]. A Sleeper-only
+#' candidate from either pass is added ONLY if Sleeper shows years_exp == 0
+#' (a true rookie, the population this function was written for) or the
+#' player's gsis id is in played_ids (he has a game this season). Before
+#' this rule, any Sleeper row with a team and an id missing from nflreadr's
+#' roster was stamped status "ACT". Sleeper still carries some retired
+#' players with a team and status Active (diagnostic 2026-12-01: Ben
+#' Roethlisberger PIT, Dwayne Haskins PIT, Clayton Thorson NYG, Blake
+#' Bortles NO, all with no 2026 game), so they entered the projection pool
+#' and Roethlisberger was Pittsburgh's top projected QB. Sleeper's own
+#' status cannot be the filter (it calls them Active) and its years_exp is
+#' frozen for them (Haskins and Thorson still read 3).
+#'
+#' Consequence, stated rather than hidden: with no games played yet
+#' (preseason, or played_ids = NULL) only rookies are admitted, so a
+#' veteran signing that nflreadr has not yet listed is refused until
+#' nflreadr lists him or he plays. Every refusal is printed by name when
+#' played_ids is supplied (the run_projection_engine() gate call).
+#'
+#' @param roster Tibble from .merge_sleeper_roster() (post-merge nflreadr
+#'   roster).
 #' @param sleeper_data Tibble from get_all_sleeper_players().
+#' @param played_ids Character vector of gsis ids with a game in the current
+#'   season, or NULL (treated as none; rookies only).
 #' @return Roster with additional Sleeper-only rookie rows bound on. New
 #'   rows carry gsis_id, full_name, team, position, status = "ACT".
 #'   Other columns are NA and filled by downstream joins as needed.
+#'   Attributes: "r29_sleeper_admission" (every candidate with admit TRUE or
+#'   FALSE and the reason) and "r29_nflreadr_gsis" (gsis ids that came from
+#'   the nflreadr roster itself).
 #' @keywords internal
-.integrate_sleeper_rookies <- function(roster, sleeper_data) {
+.integrate_sleeper_rookies <- function(roster, sleeper_data,
+                                       played_ids = NULL) {
 
   if (is.null(sleeper_data) || nrow(sleeper_data) == 0L) {
     return(roster)
@@ -1379,6 +1438,14 @@ SLEEPER_TO_NFLREADR_TEAM_MAP <- c(
     return(roster)
   }
 
+  # [2026-12-01] Carried for the admission rule only; dropped before binding
+  # so the roster's own years_exp column is untouched.
+  active_sleeper$sleeper_years_exp <- if ("years_exp" %in% names(active_sleeper)) {
+    suppressWarnings(as.integer(active_sleeper$years_exp))
+  } else {
+    NA_integer_
+  }
+
   roster_gsis <- roster %>%
     dplyr::filter(!is.na(.data$gsis_id)) %>%
     dplyr::pull(.data$gsis_id)
@@ -1394,7 +1461,8 @@ SLEEPER_TO_NFLREADR_TEAM_MAP <- c(
       full_name = .data$player_name,
       team      = .data$team,
       position  = .data$position,
-      status    = "ACT"
+      status    = "ACT",
+      sleeper_years_exp = .data$sleeper_years_exp
     ) %>%
     dplyr::distinct(gsis_id, .keep_all = TRUE)
 
@@ -1415,7 +1483,8 @@ SLEEPER_TO_NFLREADR_TEAM_MAP <- c(
       full_name = character(),
       team      = character(),
       position  = character(),
-      status    = character()
+      status    = character(),
+      sleeper_years_exp = integer()
     )
   } else {
     prospects_lookup <- prospects %>%
@@ -1450,27 +1519,57 @@ SLEEPER_TO_NFLREADR_TEAM_MAP <- c(
         full_name = .data$player_name,
         team      = .data$team,
         position  = .data$position,
-        status    = "ACT"
+        status    = "ACT",
+        sleeper_years_exp = .data$sleeper_years_exp
       ) %>%
       dplyr::distinct(gsis_id, .keep_all = TRUE)
   }
 
-  new_rows <- dplyr::bind_rows(path_a, path_b) %>%
-    dplyr::distinct(gsis_id, .keep_all = TRUE)
+  # ---- [2026-12-01] Admission rule (see roxygen above) ----
+  played_ids <- if (is.null(played_ids)) character() else
+    unique(stats::na.omit(as.character(played_ids)))
 
-  if (nrow(new_rows) == 0L) {
-    message("  Rookie integration: no Sleeper-only players to add")
-    return(roster)
-  }
+  candidates <- dplyr::bind_rows(
+    path_a %>% dplyr::mutate(path = "gsis"),
+    path_b %>% dplyr::mutate(path = "name")
+  ) %>%
+    dplyr::distinct(gsis_id, .keep_all = TRUE) %>%
+    dplyr::mutate(
+      admit_reason = dplyr::case_when(
+        dplyr::coalesce(.data$sleeper_years_exp == 0L, FALSE) ~ "rookie",
+        .data$gsis_id %in% played_ids                         ~ "played_this_season",
+        TRUE                                                  ~ "refused"
+      ),
+      admit = .data$admit_reason != "refused"
+    )
+
+  new_rows <- candidates %>%
+    dplyr::filter(.data$admit) %>%
+    dplyr::select(gsis_id, full_name, team, position, status)
+  refused <- candidates %>% dplyr::filter(!.data$admit)
 
   message(glue(
-    "  Rookie integration: ",
-    "+{nrow(path_a)} via gsis_id, ",
-    "+{nrow(path_b)} via name+position recovery, ",
-    "{nrow(new_rows)} total added to roster"
+    "  Rookie integration: {nrow(candidates)} Sleeper-only candidate(s) ",
+    "({sum(candidates$path == 'gsis')} via gsis_id, ",
+    "{sum(candidates$path == 'name')} via name+position recovery); ",
+    "admitted {nrow(new_rows)} ",
+    "({sum(candidates$admit_reason == 'rookie')} rookie, ",
+    "{sum(candidates$admit_reason == 'played_this_season')} played this season), ",
+    "refused {nrow(refused)} (years_exp > 0 and no game this season)"
   ))
+  if (length(played_ids) > 0L && nrow(refused) > 0L) {
+    message("  Refused (not on nflreadr's roster, not a rookie, no game this season):")
+    for (i in seq_len(nrow(refused))) {
+      message(glue("    {refused$full_name[i]} | {refused$position[i]} | ",
+                   "{refused$team[i]} | years_exp {refused$sleeper_years_exp[i]} | ",
+                   "{refused$gsis_id[i]} | via {refused$path[i]}"))
+    }
+  }
 
-  dplyr::bind_rows(roster, new_rows)
+  out <- if (nrow(new_rows) > 0L) dplyr::bind_rows(roster, new_rows) else roster
+  attr(out, "r29_sleeper_admission") <- candidates
+  attr(out, "r29_nflreadr_gsis")     <- roster_gsis
+  out
 }
 
 
@@ -1487,9 +1586,13 @@ SLEEPER_TO_NFLREADR_TEAM_MAP <- c(
 #' @param season Integer. Season to load.
 #' @param refresh_sleeper Logical. Apply Sleeper merge for current/future
 #'   seasons. Default TRUE.
+#' @param played_ids Character vector of gsis ids with a game this season,
+#'   passed to .integrate_sleeper_rookies() for its admission rule
+#'   [2026-12-01]. NULL admits rookies only.
 #' @return Tibble. Same schema as nflreadr::load_rosters().
 #' @keywords internal
-.load_current_roster <- function(season, refresh_sleeper = TRUE) {
+.load_current_roster <- function(season, refresh_sleeper = TRUE,
+                                 played_ids = NULL) {
 
   season <- as.integer(season)
   roster <- nflreadr::load_rosters(seasons = season)
@@ -1523,7 +1626,7 @@ SLEEPER_TO_NFLREADR_TEAM_MAP <- c(
   }
 
   refreshed <- .merge_sleeper_roster(roster, sleeper_data)
-  .integrate_sleeper_rookies(refreshed, sleeper_data)
+  .integrate_sleeper_rookies(refreshed, sleeper_data, played_ids = played_ids)
 }
 
 
@@ -4919,6 +5022,231 @@ build_projection_priors <- function(season,
 # Null-coalescing operator -- defined earlier in the file (near constants)
 
 # ==============================================================================
+# INTERNAL: .r29_ytd_join_key  [2026-12-01]
+# ==============================================================================
+
+# A real NFL gsis id. Anything else in nfl_gsis_id (the non-standard R/28
+# prospect ids, NA for the rk_ cohort) cannot match pbp player_id.
+.R29_GSIS_PATTERN <- "^00-[0-9]{7}$"
+
+# Same normalization as the output-stage roster recovery in
+# run_projection_engine(): drop suffixes, keep [a-z] only.
+.r29_norm_key_name <- function(x) {
+  nm <- tolower(as.character(x))
+  nm <- gsub("\\b(jr|sr|ii|iii|iv|v)\\b\\.?", "", nm)
+  nm <- gsub("[^a-z]", "", nm)
+  trimws(nm)
+}
+
+#' Build the season-to-date join key for every prior
+#'
+#' Adds ytd_key (a real gsis id or NA) and ytd_key_source ("gsis",
+#' "roster_name", "draft_pick_name", "unresolved") to the priors. Only the
+#' YTD and xFP joins in update_projection_with_ytd() read ytd_key; the
+#' identity columns are untouched.
+#'
+#' Recovery for rows without a real gsis, in order:
+#'   1. Unique normalized name + position against the live roster.
+#'   2. Unique normalized name + position + draft year against
+#'      nflreadr::load_draft_picks().
+#' A name that matches more than one player is refused. A recovered gsis that
+#' another prior already carries, or that two recovered rows share, is
+#' refused, so no player's games can be counted twice.
+#'
+#' @param priors Tibble from build_projection_priors().
+#' @param roster Tibble from .load_current_roster() (gsis_id, full_name,
+#'   position).
+#' @param prospects_path Path to the R/28 prospects CSV (cfb_player_name,
+#'   nfl_gsis_id, optional draft_year) used to name the non-standard ids.
+#' @param season Integer season.
+#' @return priors with ytd_key and ytd_key_source added.
+#' @keywords internal
+.r29_ytd_join_key <- function(priors, roster, prospects_path, season) {
+
+  stopifnot(all(c("player_uid", "nfl_gsis_id", "position") %in% names(priors)))
+  season <- as.integer(season)
+
+  is_std <- !is.na(priors$nfl_gsis_id) &
+    grepl(.R29_GSIS_PATTERN, priors$nfl_gsis_id)
+
+  out <- priors %>%
+    dplyr::mutate(
+      ytd_key        = dplyr::if_else(is_std, as.character(nfl_gsis_id),
+                                      NA_character_),
+      ytd_key_source = dplyr::if_else(is_std, "gsis", "unresolved")
+    )
+
+  n_need <- sum(!is_std)
+  if (n_need == 0L) {
+    message("  YTD join key: every prior carries a real gsis id.")
+    return(out)
+  }
+
+  # ---- Names for the rows that need recovery ----
+  prospects <- tryCatch(
+    readr::read_csv(prospects_path, show_col_types = FALSE),
+    error = function(e) NULL
+  )
+  if (!is.null(prospects) &&
+      all(c("nfl_gsis_id", "cfb_player_name") %in% names(prospects))) {
+    pros_year <- if ("draft_year" %in% names(prospects)) {
+      suppressWarnings(as.integer(prospects$draft_year))
+    } else {
+      rep(NA_integer_, nrow(prospects))
+    }
+    pros_nm <- tibble::tibble(
+      nfl_gsis_id    = as.character(prospects$nfl_gsis_id),
+      pros_name      = prospects$cfb_player_name,
+      pros_draft_year = pros_year
+    ) %>%
+      dplyr::filter(!is.na(.data$nfl_gsis_id)) %>%
+      dplyr::distinct(nfl_gsis_id, .keep_all = TRUE)
+  } else {
+    message("  YTD join key: R/28 prospects unreadable; recovering rk_ ",
+            "cohort by uid name only.")
+    pros_nm <- tibble::tibble(nfl_gsis_id = character(),
+                              pros_name = character(),
+                              pros_draft_year = integer())
+  }
+
+  uid_part <- function(uid, k) {
+    vapply(strsplit(uid, "_", fixed = TRUE),
+           function(p) if (length(p) >= k) p[k] else NA_character_,
+           character(1))
+  }
+
+  cand <- out %>%
+    dplyr::filter(.data$ytd_key_source == "unresolved") %>%
+    dplyr::select(player_uid, nfl_gsis_id, position) %>%
+    dplyr::mutate(nfl_gsis_id = as.character(nfl_gsis_id)) %>%
+    dplyr::left_join(pros_nm, by = "nfl_gsis_id", na_matches = "never",
+                     relationship = "many-to-one") %>%
+    dplyr::mutate(
+      .is_rk     = startsWith(player_uid, "rk_"),
+      name_norm  = dplyr::if_else(
+        .is_rk, uid_part(player_uid, 2L), .r29_norm_key_name(pros_name)
+      ),
+      draft_year = dplyr::coalesce(
+        pros_draft_year,
+        dplyr::if_else(.is_rk,
+                       suppressWarnings(as.integer(uid_part(player_uid, 3L))),
+                       NA_integer_)
+      ),
+      pos_key  = toupper(as.character(position)),
+      name_key = dplyr::if_else(!is.na(name_norm) & nchar(name_norm) > 0,
+                                paste0(name_norm, "|", pos_key), NA_character_)
+    )
+
+  # ---- Pass 1: live roster, unique name + position ----
+  roster_keys <- roster %>%
+    dplyr::filter(!is.na(.data$gsis_id),
+                  grepl(.R29_GSIS_PATTERN, .data$gsis_id)) %>%
+    dplyr::transmute(
+      name_key  = paste0(.r29_norm_key_name(.data$full_name), "|",
+                         toupper(as.character(.data$position))),
+      gsis_from_roster = as.character(.data$gsis_id)
+    ) %>%
+    dplyr::distinct()
+  amb_roster <- roster_keys %>%
+    dplyr::count(name_key, name = "n") %>%
+    dplyr::filter(n > 1L) %>%
+    dplyr::pull(name_key)
+  roster_keys <- roster_keys %>%
+    dplyr::filter(!.data$name_key %in% amb_roster)
+
+  cand <- cand %>%
+    dplyr::left_join(roster_keys, by = "name_key", na_matches = "never",
+                     relationship = "many-to-one")
+
+  # ---- Pass 2: draft picks, unique name + position + draft year ----
+  draft_picks <- tryCatch(
+    nflreadr::load_draft_picks(seasons = (season - 5L):season),
+    error = function(e) {
+      message(glue("  YTD join key: draft picks lookup failed: ",
+                   "{conditionMessage(e)}"))
+      NULL
+    }
+  )
+  if (!is.null(draft_picks) &&
+      all(c("season", "gsis_id", "pfr_player_name", "position") %in%
+          names(draft_picks))) {
+    dp_keys <- draft_picks %>%
+      dplyr::filter(!is.na(.data$gsis_id),
+                    grepl(.R29_GSIS_PATTERN, .data$gsis_id)) %>%
+      dplyr::transmute(
+        name_key   = paste0(.r29_norm_key_name(.data$pfr_player_name), "|",
+                            toupper(as.character(.data$position))),
+        draft_year = as.integer(.data$season),
+        gsis_from_draft = as.character(.data$gsis_id)
+      ) %>%
+      dplyr::distinct()
+    amb_dp <- dp_keys %>%
+      dplyr::count(name_key, draft_year, name = "n") %>%
+      dplyr::filter(n > 1L)
+    dp_keys <- dp_keys %>%
+      dplyr::anti_join(amb_dp, by = c("name_key", "draft_year"))
+    cand <- cand %>%
+      dplyr::left_join(dp_keys, by = c("name_key", "draft_year"),
+                       na_matches = "never", relationship = "many-to-one")
+  } else {
+    cand <- cand %>% dplyr::mutate(gsis_from_draft = NA_character_)
+  }
+
+  cand <- cand %>%
+    dplyr::mutate(
+      rec_key = dplyr::coalesce(gsis_from_roster, gsis_from_draft),
+      rec_src = dplyr::case_when(
+        !is.na(gsis_from_roster) ~ "roster_name",
+        !is.na(gsis_from_draft)  ~ "draft_pick_name",
+        TRUE                     ~ "unresolved"
+      )
+    )
+
+  # ---- Collision guard: never count one player's games twice ----
+  std_keys <- out$ytd_key[out$ytd_key_source == "gsis"]
+  dup_rec  <- cand$rec_key[!is.na(cand$rec_key) &
+                             duplicated(cand$rec_key)]
+  collide  <- !is.na(cand$rec_key) &
+    (cand$rec_key %in% std_keys | cand$rec_key %in% dup_rec)
+  n_collide <- sum(collide)
+  cand$rec_src[collide] <- "unresolved"
+  cand$rec_key[collide] <- NA_character_
+
+  out <- out %>%
+    dplyr::left_join(cand %>% dplyr::select(player_uid, rec_key, rec_src),
+                     by = "player_uid", relationship = "one-to-one") %>%
+    dplyr::mutate(
+      ytd_key        = dplyr::coalesce(ytd_key, rec_key),
+      ytd_key_source = dplyr::if_else(ytd_key_source == "gsis",
+                                      "gsis", dplyr::coalesce(rec_src,
+                                                              "unresolved"))
+    ) %>%
+    dplyr::select(-rec_key, -rec_src)
+
+  src_n <- table(factor(out$ytd_key_source,
+                        levels = c("gsis", "roster_name", "draft_pick_name",
+                                   "unresolved")))
+  message(glue(
+    "  YTD join key: {src_n[['gsis']]} real gsis, ",
+    "{src_n[['roster_name']]} recovered by roster name+position, ",
+    "{src_n[['draft_pick_name']]} by draft-pick name+position+year, ",
+    "{src_n[['unresolved']]} unresolved ",
+    "({n_collide} refused as a gsis already in use)."
+  ))
+  unres <- cand %>%
+    dplyr::filter(rec_src == "unresolved") %>%
+    dplyr::mutate(show = dplyr::coalesce(pros_name, name_norm, player_uid))
+  if (nrow(unres) > 0L) {
+    for (i in seq_len(nrow(unres))) {
+      message(glue("    unresolved: {unres$player_uid[i]} | ",
+                   "{unres$show[i]} | {unres$position[i]}"))
+    }
+  }
+
+  out
+}
+
+# ==============================================================================
 # EXPORT 5: update_projection_with_ytd
 # ==============================================================================
 
@@ -4995,14 +5323,23 @@ update_projection_with_ytd <- function(priors, ytd_stats, week,
                  "observed_weight={round(observed_weight, 3)}"))
   }
 
+  # [2026-12-01] Season-to-date joins key on ytd_key, built by
+  # .r29_ytd_join_key() in run_projection_engine(). nfl_gsis_id holds the
+  # non-standard R/28 prospect id for capped rookies and never matched pbp
+  # player_id. Callers that pass priors without ytd_key (the R/58 and R/63
+  # backtests) keep the previous behaviour exactly.
+  if (!"ytd_key" %in% names(priors)) {
+    priors <- priors %>% dplyr::mutate(ytd_key = as.character(nfl_gsis_id))
+  }
+
   # Join priors to YTD stats
   updated <- priors %>%
     dplyr::left_join(
       ytd_stats %>% dplyr::select(player_id, team, ytd_n_games, ytd_mean,
                                    ytd_sigma),
-      # na_matches = "never": nfl_gsis_id is NA for the id-less rookie cohort
-      # and would otherwise match NA player_id rows on the right.
-      by = c("nfl_gsis_id" = "player_id"), na_matches = "never"
+      # na_matches = "never": ytd_key is NA for unresolved rows and would
+      # otherwise match NA player_id rows on the right.
+      by = c("ytd_key" = "player_id"), na_matches = "never"
     ) %>%
     dplyr::rename(ytd_n = ytd_n_games) %>%
     dplyr::mutate(
@@ -5060,7 +5397,7 @@ update_projection_with_ytd <- function(priors, ytd_stats, week,
     w_lin_now <- 1 - compute_prior_weight(week)
     n_before  <- nrow(updated)
     updated <- updated %>%
-      dplyr::left_join(xfp_ytd, by = c("nfl_gsis_id" = "player_id"),
+      dplyr::left_join(xfp_ytd, by = c("ytd_key" = "player_id"),
                        na_matches = "never", relationship = "many-to-one") %>%
       dplyr::left_join(
         xfp_params %>% dplyr::rename(xfp_wired = wired, xfp_k1 = k1, xfp_a1 = a1,
@@ -5530,7 +5867,34 @@ run_projection_engine <- function(season,
     pbp <- NULL
   }
 
-  roster <- .load_current_roster(season = season)
+  # [2026-12-01] Fix queue item 1, Part 1. Ids with a game this season, through
+  # ytd_through (the same window the YTD update uses). Feeds the Sleeper-only
+  # admission rule in .integrate_sleeper_rookies(): a player Sleeper has and
+  # nflreadr does not is admitted only as a rookie or if he is in this set.
+  played_ids <- character()
+  if (!is.null(pbp) && ytd_through >= 1L) {
+    id_cols <- intersect(c("passer_player_id", "rusher_player_id",
+                           "receiver_player_id"), names(pbp))
+    pbp_played <- pbp %>%
+      dplyr::filter(.data$season_type == "REG", !is.na(.data$week),
+                    .data$week <= ytd_through) %>%
+      dplyr::select(dplyr::all_of(id_cols))
+    played_ids <- unique(stats::na.omit(as.character(unlist(pbp_played,
+                                                            use.names = FALSE))))
+    message(glue("  Played this season (weeks 1-{ytd_through}): ",
+                 "{length(played_ids)} player id(s) from ",
+                 "{paste(id_cols, collapse = ', ')}"))
+  }
+
+  roster <- .load_current_roster(season = season, played_ids = played_ids)
+  # Captured now: dplyr verbs downstream drop attributes.
+  roster_admission <- attr(roster, "r29_sleeper_admission")
+  nflreadr_gsis    <- attr(roster, "r29_nflreadr_gsis")
+
+  # [2026-12-01] Season-to-date join key (see .r29_ytd_join_key()).
+  priors <- .r29_ytd_join_key(priors, roster = roster,
+                              prospects_path = prospects_path,
+                              season = season)
 
   # ---- STEP 5: Compute YTD stats ----
   # [2026-09-30] LEAK FIX. The filter was week <= current_week with
@@ -5868,6 +6232,35 @@ run_projection_engine <- function(season,
     message(glue("  Active roster filter: kept {n_after_filter}, ",
                  "dropped {n_dropped} ",
                  "(retired, unsigned, or unverifiable)"))
+
+    # [2026-12-01] Fix queue item 1, Part 1: retired-suspect count, target 0.
+    # A pool row with a real gsis id that is not on nflreadr's roster, has no
+    # game this season and was not admitted as a Sleeper rookie got in through
+    # some route other than the two gated ones. Rows still carrying an R/28
+    # prospect id cannot be checked this way and are counted separately.
+    if (!is.null(nflreadr_gsis)) {
+      rookie_ids <- if (!is.null(roster_admission)) {
+        roster_admission$gsis_id[roster_admission$admit_reason == "rookie"]
+      } else character()
+      real_id <- !is.na(with_names$nfl_gsis_id) &
+        grepl(.R29_GSIS_PATTERN, with_names$nfl_gsis_id)
+      suspects <- with_names[real_id &
+                               !with_names$nfl_gsis_id %in% nflreadr_gsis &
+                               !with_names$nfl_gsis_id %in% played_ids &
+                               !with_names$nfl_gsis_id %in% rookie_ids, ,
+                             drop = FALSE]
+      message(glue("  Retired suspects in pool (real gsis, not on nflreadr's ",
+                   "roster, no game this season, not a Sleeper rookie): ",
+                   "{nrow(suspects)} (target 0); ",
+                   "{sum(!real_id)} row(s) carry a non-gsis id and are not checked"))
+      for (i in seq_len(nrow(suspects))) {
+        message(glue("    {suspects$player_name[i]} | {suspects$position[i]} | ",
+                     "{suspects$team[i]} | {suspects$nfl_gsis_id[i]}"))
+      }
+    } else {
+      message("  Retired-suspect check skipped: no Sleeper admission record ",
+              "(Sleeper refresh not applied this run)")
+    }
   } else {
     n_after_filter <- nrow(with_names)
     message(glue("  Active roster filter DISABLED ",
