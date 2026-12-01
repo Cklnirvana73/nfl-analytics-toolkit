@@ -167,6 +167,18 @@
 #
 # CHANGELOG
 # ---------
+# 3.6b [2026-12-01] Fix queue item 1, Part 2: R/30's starter step decides QB1.
+#      After the depth chart is built (STEP 3.5), each team's R/30 starter
+#      (qb_id, real gsis only) is made QB1 and the team's other QBs move down
+#      one; a starter missing from the chart is inserted under his R/30 name,
+#      and a starter's row on another team's chart is removed. Before this,
+#      R/31's QB1 was the August chart's QB1 and R/32 attributed the passing
+#      anchor and QB carries to it, logging the R/30 mismatch only (7 teams on
+#      the week 13 Part 1 run). Committee tagging now applies only to teams
+#      R/30 still fans by committee. The console prints the R/30-vs-R/31 QB1
+#      disagreement count (target 0). Present-day runs only
+#      (use_sleeper_overrides = TRUE); holdouts (R/45, R/64) are unchanged.
+#      No column change; schema tag unchanged.
 # 3.6a [2026-12-01] Fix queue item 1, Part 1: inactive players out of the
 #      depth chart. After the Sleeper merge, a chart row is kept only if the
 #      player passes the same roster test R/29 applies: on nflreadr's 2026
@@ -1453,6 +1465,131 @@ SLEEPER_TO_NFLREADR_TEAM_MAP_R31 <- c(
   }
 
   result
+}
+
+# ------------------------------------------------------------------------------
+# R/30 starter -> R/31 QB1  [2026-12-01, fix queue item 1 Part 2]
+# ------------------------------------------------------------------------------
+#
+# WHAT WENT WRONG. R/31's QB1 came from the depth chart R/31 allocates from:
+# nflreadr's last complete preseason snapshot plus the Sleeper merge, which
+# carries Sleeper's team but keeps nflreadr's order. In-season QB changes never
+# reached it. R/32 gives the R/30 passing anchor and the QB rush carries to
+# R/31's QB1 and only logs a disagreement with R/30, so the real starter was
+# carried as a backup (week 11 column: PIT, IND, NE, PHI, LV).
+#
+# THE FIX. R/30's starter step (last game, injury fallback, depth chart,
+# roster, CSV) is the authority. Its pick becomes QB1 here; the rest of the
+# team's QBs keep their order behind him.
+
+# R/30 rows with a real gsis starter, outside committee rows.
+.r31_starters_from_r30 <- function(team_volumes) {
+  empty <- tibble::tibble(team = character(), starter_qb_id = character(),
+                          starter_name = character(), starter_basis = character())
+  if (!"qb_id" %in% names(team_volumes)) {
+    message("  R/30 starters: no qb_id column; QB1 left to the depth chart")
+    return(empty)
+  }
+  tv <- team_volumes
+  if ("committee_group" %in% names(tv)) tv <- tv[is.na(tv$committee_group), , drop = FALSE]
+  if (!"starter_name" %in% names(tv))  tv$starter_name  <- NA_character_
+  if (!"starter_basis" %in% names(tv)) tv$starter_basis <- NA_character_
+  real <- !is.na(tv$qb_id) & grepl("^00-[0-9]{7}$", tv$qb_id)
+  if (any(!real & !is.na(tv$qb_id))) {
+    bad <- tv[!real & !is.na(tv$qb_id), , drop = FALSE]
+    message(glue("  R/30 starters: {nrow(bad)} non-gsis qb_id skipped ",
+                 "({paste(bad$team, bad$qb_id, collapse = '; ')})"))
+  }
+  out <- tv[real, , drop = FALSE] %>%
+    dplyr::transmute(team = .data$team, starter_qb_id = .data$qb_id,
+                     starter_name = .data$starter_name,
+                     starter_basis = .data$starter_basis) %>%
+    dplyr::distinct(team, .keep_all = TRUE)
+  message(glue("  R/30 starters: {nrow(out)} team(s) ",
+               "({paste(names(table(out$starter_basis, useNA = 'ifany')), ",
+               "table(out$starter_basis, useNA = 'ifany'), sep = '=', collapse = ', ')})"))
+  out
+}
+
+.r31_apply_starters <- function(dc, starters) {
+  if (nrow(starters) == 0L) {
+    message("  No R/30 starters; QB1 left to the depth chart")
+    return(dc)
+  }
+  qb_before <- dc %>% dplyr::filter(.data$position == "QB")
+  old_qb1 <- qb_before %>%
+    dplyr::group_by(.data$team) %>%
+    dplyr::slice_min(.data$depth_rank_raw, n = 1L, with_ties = FALSE) %>%
+    dplyr::ungroup() %>%
+    dplyr::select(team, old_id = nfl_gsis_id, old_name = player_name)
+
+  # A starter listed on another team's chart (trade, release) leaves that team.
+  moved <- qb_before %>%
+    dplyr::inner_join(starters %>% dplyr::select(starter_qb_id, st_team = team),
+                      by = c("nfl_gsis_id" = "starter_qb_id")) %>%
+    dplyr::filter(.data$team != .data$st_team)
+  if (nrow(moved) > 0L) {
+    dc <- dc %>% dplyr::anti_join(moved %>% dplyr::select(nfl_gsis_id, team, position),
+                                  by = c("nfl_gsis_id", "team", "position"))
+  }
+
+  # A starter missing from his team's chart is inserted.
+  have <- dc %>% dplyr::filter(.data$position == "QB")
+  ins <- starters %>%
+    dplyr::anti_join(have, by = c("team", "starter_qb_id" = "nfl_gsis_id"))
+  if (nrow(ins) > 0L) {
+    new_rows <- tibble::tibble(
+      nfl_gsis_id    = ins$starter_qb_id,
+      player_name    = dplyr::coalesce(ins$starter_name, ins$starter_qb_id),
+      team           = ins$team,
+      position       = "QB",
+      depth_rank_raw = 0L
+    )
+    if ("depth_was_missing" %in% names(dc)) new_rows$depth_was_missing <- FALSE
+    dc <- dplyr::bind_rows(dc, new_rows)
+  }
+
+  st_key <- paste(starters$team, starters$starter_qb_id)
+  qb <- dc %>%
+    dplyr::filter(.data$position == "QB") %>%
+    dplyr::mutate(.is_st = paste(.data$team, .data$nfl_gsis_id) %in% st_key) %>%
+    dplyr::group_by(.data$team) %>%
+    dplyr::arrange(dplyr::desc(.data$.is_st), .data$depth_rank_raw,
+                   .data$player_name, .by_group = TRUE) %>%
+    dplyr::mutate(depth_rank_raw = dplyr::row_number()) %>%
+    dplyr::ungroup() %>%
+    dplyr::select(-.is_st)
+  dc <- dplyr::bind_rows(dc %>% dplyr::filter(.data$position != "QB"), qb)
+
+  changed <- starters %>%
+    dplyr::left_join(old_qb1, by = "team") %>%
+    dplyr::filter(is.na(.data$old_id) | .data$old_id != .data$starter_qb_id)
+  message(glue("  QB1 set from R/30 for {nrow(starters)} team(s): {nrow(changed)} changed, ",
+               "{nrow(ins)} starter(s) inserted (not on the chart), ",
+               "{nrow(moved)} row(s) removed from another team"))
+  for (i in seq_len(nrow(changed))) {
+    message(glue("    {changed$team[i]}: {dplyr::coalesce(changed$old_name[i], '(none)')} -> ",
+                 "{dplyr::coalesce(changed$starter_name[i], changed$starter_qb_id[i])} ",
+                 "[{changed$starter_basis[i]}]",
+                 "{if (changed$starter_qb_id[i] %in% ins$starter_qb_id) ' (inserted)' else ''}"))
+  }
+  dc
+}
+
+.r31_starter_agreement <- function(output, starters) {
+  if (nrow(starters) == 0L) return(invisible(NULL))
+  qb1 <- output %>%
+    dplyr::filter(.data$position == "QB", .data$depth_position == "QB1") %>%
+    dplyr::group_by(.data$team) %>%
+    dplyr::summarise(qb1_ids = list(.data$nfl_gsis_id), .groups = "drop")
+  chk <- starters %>%
+    dplyr::left_join(qb1, by = "team") %>%
+    dplyr::mutate(agree = purrr::map2_lgl(.data$starter_qb_id, .data$qb1_ids,
+                                          ~ !is.null(.y) && .x %in% .y))
+  bad <- chk %>% dplyr::filter(!.data$agree)
+  message(glue("  R/30 starter vs R/31 QB1: {nrow(bad)} team(s) disagree (target 0)",
+               "{if (nrow(bad) > 0) paste0(' (', paste(bad$team, collapse = ', '), ')') else ''}"))
+  invisible(chk)
 }
 
 # ------------------------------------------------------------------------------
@@ -3101,6 +3238,14 @@ allocate_player_volumes <- function(team_volumes_path  = TEAM_VOLUMES_RDS,
   team_volumes <- readRDS(team_volumes_path)
   message(glue("  Loaded {nrow(team_volumes)} team volume projections"))
 
+  # [2026-12-01] R/30's starter per team (fix queue item 1 Part 2), read before
+  # the committee collapse below. Committee teams R/30 still fans keep the
+  # committee path and are not given a single starter here.
+  r30_starters   <- .r31_starters_from_r30(team_volumes)
+  comm_teams_r30 <- if ("committee_group" %in% names(team_volumes)) {
+    unique(team_volumes$team[!is.na(team_volumes$committee_group)])
+  } else character()
+
   # Committee teams carry >1 R/30 row (one per candidate QB). R/31 uses only
   # team-level pass/rush volume here, near-identical across candidates, so
   # collapse to one representative row per team (highest QB quality). Prevents
@@ -3132,6 +3277,19 @@ allocate_player_volumes <- function(team_volumes_path  = TEAM_VOLUMES_RDS,
   # shares are computed.
   message("\nSTEP 3.5/7: Correcting rookie depth ranks via draft capital")
   depth_chart <- .correct_rookie_depth_ranks(depth_chart, rookies)
+
+  # STEP 3.6 [2026-12-01]: R/30's starter step decides each team's QB1.
+  # Present-day runs only, same guard as the Part 1 inactive check: on a
+  # holdout (use_sleeper_overrides = FALSE, R/45 and R/64) R/30's depth-chart
+  # pick for a past season is not a preseason information set, so R/31 keeps
+  # its own leak-safe chart there.
+  message("\nSTEP 3.6/7: Setting QB1 from R/30's starter step")
+  if (isTRUE(use_sleeper_overrides)) {
+    depth_chart <- .r31_apply_starters(depth_chart, r30_starters)
+  } else {
+    message("  Skipped (use_sleeper_overrides = FALSE, holdout run)")
+    r30_starters <- r30_starters[0, , drop = FALSE]
+  }
 
   # STEP 4: Load talent inputs and compute talent multipliers.
   # Prospects keep the R/28 college score; veterans (years_exp >=
@@ -3255,7 +3413,9 @@ allocate_player_volumes <- function(team_volumes_path  = TEAM_VOLUMES_RDS,
   # starters. RB allocation above is unchanged (it used the depth-QB1 subtract).
   output <- output %>%
     dplyr::left_join(.load_qb_committees_alloc(path = qb_committees_path,
-                                               season = season),
+                                               season = season) %>%
+                       # [2026-12-01] only teams R/30 still fans by committee
+                       dplyr::filter(.data$team %in% comm_teams_r30),
                      by = c("team", "nfl_gsis_id" = "qb_id")) %>%
     dplyr::mutate(
       expected_carries_pg = dplyr::if_else(
@@ -3264,6 +3424,9 @@ allocate_player_volumes <- function(team_volumes_path  = TEAM_VOLUMES_RDS,
         .data$expected_carries_pg
       )
     )
+
+  # [2026-12-01] Done check: R/30 starter vs R/31 QB1, target 0.
+  .r31_starter_agreement(output, r30_starters)
 
   # Save outputs
   if (save_output) {

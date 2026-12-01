@@ -148,7 +148,11 @@
 #   projected_rush_yds_pg      dbl   FINAL projection: historical (no qb adj)
 #   projected_pass_tds_pg      dbl   FINAL projection: historical scaled by qb_quality
 #   projected_rush_tds_pg      dbl   FINAL projection: historical
-#   schema_tag                 chr   "s2_w15_team_vol_v2"
+#   starter_basis              chr   Layer that chose qb_id: last_game,
+#                                     fallback_season, depth_chart,
+#                                     roster_fallback, csv_override [v3]
+#   starter_name               chr   Starter's name (nflreadr roster) [v3]
+#   schema_tag                 chr   "s2_w15_team_vol_v3"
 #
 # SOURCE DEPENDENCIES
 # -------------------
@@ -163,10 +167,31 @@
 #                                                          current_season_sos)
 #
 # Author: Christian K. LeBlanc
-# Version: 2.0
+# Version: 2.1
 #
 # CHANGELOG
 # ---------
+# 2.1  [2026-12-01] Fix queue item 1, Part 2: the in-season starter rule.
+#      .resolve_qb_starters() precedence is now
+#        0. last game (in-season, as_of_week >= 2): the QB with the most
+#           dropbacks in the team's latest game before as_of_week; if he is
+#           not available this week (R/59's availability rules, Sleeper +
+#           injury report + manual override), the available QB with the most
+#           season dropbacks whose latest game was for this team. Same rule
+#           R/65 .r65_qb_roles() has used since 2026-10-09.
+#        1. depth chart, now one snapshot: the latest dt (in-season) or the
+#           latest dt before Sep 1 (preseason). The 2026 feed is a daily
+#           archive with no week column, and the old code took the best rank
+#           a QB held on ANY archived day since March (R/31 documented and
+#           fixed the same defect for itself on 2026-08-10).
+#        2. roster fallback, 3. CSV override: unchanged.
+#      Output gains starter_basis (which layer chose qb_id) and starter_name.
+#      In-season, a committee team (qb_committees_2026.csv) whose starter was
+#      set by the last-game rule or the CSV is no longer fanned into one row
+#      per candidate: the starter step decides (the July file still listed
+#      Kirk Cousins, now at MIN, and Mendoza under his R/28 prospect id
+#      MEN516487, which never matched R/31 or R/32). Preseason committee
+#      behavior is unchanged. Schema tag -> s2_w15_team_vol_v3.
 # 2.0  Strength-of-schedule (SOS) v2 added. Defensive quality measured as EPA
 #      allowed per play type (pass/rush) relative to league average, following
 #      R/10's EPA-not-yards principle. Two preseason components: retrospective
@@ -363,7 +388,7 @@ R30_OUTPUT_RDS_PATH <- here::here("data", "season2_cache",
 R30_OUTPUT_CSV_PATH <- here::here("data", "season2_cache",
                               "s2_week15_team_volumes.csv")
 
-R30_SCHEMA_TAG <- "s2_w15_team_vol_v2"
+R30_SCHEMA_TAG <- "s2_w15_team_vol_v3"   # v3: starter_basis, starter_name [2026-12-01]
 
 # Active 2026 NFL teams. Used to filter the output to only active teams
 # (excludes historical codes like STL, OAK, SD that may appear in older pbp).
@@ -1235,7 +1260,8 @@ utils::globalVariables(c(
 #' @param season Integer. Target season (default SEASON).
 #' @return Tibble (team, starter_qb_id, starter_source) or NULL on failure.
 #' @keywords internal
-.detect_starters_from_depth_charts <- function(season = SEASON) {
+.detect_starters_from_depth_charts <- function(season = SEASON,
+                                               as_of_week = NULL) {
 
   dc <- tryCatch(
     nflreadr::load_depth_charts(seasons = season),
@@ -1274,6 +1300,24 @@ utils::globalVariables(c(
 
   if (nrow(df) == 0L) return(NULL)
 
+  # [2026-12-01] ONE SNAPSHOT. The 2026 feed is a daily archive keyed by dt
+  # with no week column (328 snapshots, March 22 to Dec 1 on the 2026-12-01
+  # diagnostic). Without this filter the slice_min below took the best rank a
+  # QB held on ANY archived day. Each team now uses its own latest dt: the
+  # latest overall in-season, the latest before Sep 1 preseason.
+  if ("dt" %in% nm && any(!is.na(df[["dt"]]))) {
+    cutoff <- if (is.null(as_of_week)) paste0(as.integer(season), "-09-01") else "9999-12-31"
+    df <- df %>%
+      dplyr::filter(!is.na(.data$dt), substr(.data$dt, 1, 10) < cutoff) %>%
+      dplyr::group_by(.data$.team) %>%
+      dplyr::filter(.data$dt == max(.data$dt)) %>%
+      dplyr::ungroup()
+    if (nrow(df) == 0L) return(NULL)
+    message(glue("    Depth chart: one snapshot per team ",
+                 "({if (is.null(as_of_week)) 'latest before ' else 'latest, through '}",
+                 "{if (is.null(as_of_week)) cutoff else max(df$dt)})"))
+  }
+
   # If a week column exists, keep only the most recent week per team so the
   # latest known depth chart wins.
   if ("week" %in% nm) {
@@ -1305,6 +1349,160 @@ utils::globalVariables(c(
 
   if (nrow(starters) == 0L) return(NULL)
   starters
+}
+
+# ------------------------------------------------------------------------------
+# .r30_qb_availability  [2026-12-01]
+# ------------------------------------------------------------------------------
+#
+# Availability for the last-game rule, using R/59's feeds and R/59's exact
+# classification (.r59_availability + .r59_classify_availability), so the
+# starter step and the weekly bands agree on who is out. R/59 is sourced on
+# first use only. Unknown availability (no feed) counts as available, the
+# same default R/59 uses ("active" with avail_source no_feed).
+#
+# @return Tibble qb_id, availability, available (one row per id).
+.r30_qb_availability <- function(season, week, qb_ids) {
+  qb_ids <- unique(stats::na.omit(as.character(qb_ids)))
+  out_default <- tibble::tibble(qb_id = qb_ids, availability = "unknown",
+                                available = TRUE)
+  if (length(qb_ids) == 0L) return(out_default)
+
+  if (!exists(".r59_classify_availability", mode = "function")) {
+    ok <- tryCatch({
+      source(here::here("R", "59_weekly_projection_bands.R"))
+      TRUE
+    }, error = function(e) {
+      message(glue("    Starter availability: R/59 could not be sourced ",
+                   "({e$message}); every QB treated as available"))
+      FALSE
+    })
+    if (!ok) return(out_default)
+  }
+
+  ros <- tryCatch(nflreadr::load_rosters(seasons = season), error = function(e) NULL)
+  nm_lookup <- if (!is.null(ros) && all(c("gsis_id", "full_name") %in% names(ros))) {
+    ros %>% dplyr::filter(!is.na(.data$gsis_id)) %>%
+      dplyr::distinct(gsis_id, .keep_all = TRUE) %>%
+      dplyr::select(nfl_gsis_id = gsis_id, player_name = full_name)
+  } else {
+    tibble::tibble(nfl_gsis_id = character(), player_name = character())
+  }
+
+  df <- tibble::tibble(nfl_gsis_id = qb_ids, position = "QB", on_bye = FALSE) %>%
+    dplyr::left_join(nm_lookup, by = "nfl_gsis_id")
+
+  av <- .r59_availability(season, week)
+  cls <- .r59_classify_availability(df, av)
+  cls %>% dplyr::transmute(qb_id = .data$nfl_gsis_id,
+                           availability = .data$availability,
+                           available = .data$playable)
+}
+
+# ------------------------------------------------------------------------------
+# .detect_starters_last_game  [2026-12-01, fix queue item 1 Part 2]
+# ------------------------------------------------------------------------------
+#
+# The in-season starter rule, ported from R/65 .r65_qb_roles() (2026-10-09):
+#   1. starter = the QB with the most dropbacks (passes, sacks, scrambles) in
+#      the team's latest regular-season game before as_of_week
+#   2. if he is not available this week, the available QB with the most
+#      dropbacks for this team this season whose latest game was for this
+#      team (a traded or released QB cannot be promoted)
+#   3. otherwise the team is left to the depth-chart layer
+# Diagnostic 2026-12-01 (week 13): the week 12 last-game starter disagreed with
+# R/31's QB1 at 10 teams and with R/30's depth-chart pick at 5.
+#
+# @return Tibble team, starter_qb_id, starter_source ("last_game" or
+#   "fallback_season"); empty when as_of_week is NULL or < 2, or pbp is missing.
+.detect_starters_last_game <- function(season = SEASON, as_of_week = NULL,
+                                       cache_dir = CACHE_DIR_DEFAULT) {
+  empty <- tibble::tibble(team = character(), starter_qb_id = character(),
+                          starter_source = character())
+  if (is.null(as_of_week) || as.integer(as_of_week) < 2L) return(empty)
+  wk <- as.integer(as_of_week)
+
+  pbp <- tryCatch(load_normalized_season(season, cache_dir = cache_dir),
+                  error = function(e) {
+                    message(glue("    Last-game rule: {season} pbp unavailable ",
+                                 "({e$message}); deferring to depth charts"))
+                    NULL
+                  })
+  need <- c("season_type", "week", "game_id", "posteam", "qb_dropback",
+            "passer_player_id", "rusher_player_id")
+  if (is.null(pbp) || !all(need %in% names(pbp))) {
+    if (!is.null(pbp)) message("    Last-game rule: pbp missing columns; deferring to depth charts")
+    return(empty)
+  }
+
+  db <- pbp %>%
+    dplyr::filter(.data$season_type == "REG", !is.na(.data$week),
+                  .data$week < wk,
+                  dplyr::coalesce(as.numeric(.data$qb_dropback), 0) == 1,
+                  !is.na(.data$posteam)) %>%
+    dplyr::mutate(qb_id = dplyr::coalesce(.data$passer_player_id,
+                                          .data$rusher_player_id),
+                  team  = .normalize_team_codes(.data$posteam)) %>%
+    dplyr::filter(!is.na(.data$qb_id), .data$team %in% ACTIVE_TEAMS_2026) %>%
+    dplyr::count(team, week, game_id, qb_id, name = "dropbacks")
+  rm(pbp)
+  if (nrow(db) == 0L) return(empty)
+
+  last_start <- db %>%
+    dplyr::group_by(.data$team) %>%
+    dplyr::filter(.data$week == max(.data$week)) %>%
+    dplyr::slice_max(.data$dropbacks, n = 1L, with_ties = FALSE) %>%
+    dplyr::ungroup() %>%
+    dplyr::select(team, last_id = qb_id, last_week = week)
+  season_db <- db %>%
+    dplyr::count(team, qb_id, wt = dropbacks, name = "season_dropbacks")
+  latest_team <- db %>%
+    dplyr::group_by(.data$qb_id) %>%
+    dplyr::filter(.data$week == max(.data$week)) %>%
+    dplyr::slice_max(.data$dropbacks, n = 1L, with_ties = FALSE) %>%
+    dplyr::ungroup() %>%
+    dplyr::select(qb_id, latest_team = team)
+
+  av <- .r30_qb_availability(season, wk, unique(db$qb_id))
+
+  res <- purrr::map_dfr(split(last_start, last_start$team), function(ls) {
+    t  <- ls$team[1]
+    a1 <- av$available[match(ls$last_id, av$qb_id)]
+    if (is.na(a1) || isTRUE(a1)) {
+      return(tibble::tibble(team = t, starter_qb_id = ls$last_id,
+                            starter_source = "last_game"))
+    }
+    fb <- season_db %>%
+      dplyr::filter(.data$team == t, .data$qb_id != ls$last_id) %>%
+      dplyr::inner_join(latest_team, by = "qb_id") %>%
+      dplyr::filter(.data$latest_team == t) %>%
+      dplyr::left_join(av, by = "qb_id") %>%
+      dplyr::filter(dplyr::coalesce(.data$available, TRUE)) %>%
+      dplyr::arrange(dplyr::desc(.data$season_dropbacks))
+    if (nrow(fb) > 0L) {
+      return(tibble::tibble(team = t, starter_qb_id = fb$qb_id[1],
+                            starter_source = "fallback_season"))
+    }
+    tibble::tibble(team = t, starter_qb_id = NA_character_,
+                   starter_source = "unresolved")
+  })
+
+  n_lg <- sum(res$starter_source == "last_game")
+  n_fb <- sum(res$starter_source == "fallback_season")
+  unres <- res$team[res$starter_source == "unresolved"]
+  message(glue("    Last-game rule (games before week {wk}): {n_lg} last-game ",
+               "starter(s), {n_fb} injury fallback(s), {length(unres)} left to ",
+               "the depth chart{if (length(unres) > 0) paste0(' (', paste(unres, collapse = ', '), ')') else ''}"))
+  if (n_fb > 0L) {
+    fbt <- res %>% dplyr::filter(.data$starter_source == "fallback_season") %>%
+      dplyr::left_join(last_start %>% dplyr::select(team, last_id), by = "team")
+    for (i in seq_len(nrow(fbt))) {
+      message(glue("      {fbt$team[i]}: last-game starter {fbt$last_id[i]} not available ",
+                   "({av$availability[match(fbt$last_id[i], av$qb_id)]}); ",
+                   "fallback {fbt$starter_qb_id[i]}"))
+    }
+  }
+  res %>% dplyr::filter(.data$starter_source != "unresolved")
 }
 
 # ------------------------------------------------------------------------------
@@ -1420,10 +1618,23 @@ utils::globalVariables(c(
 #' @keywords internal
 .resolve_qb_starters <- function(season = SEASON,
                                  qb_stats_2025 = NULL,
-                                 qb_changes_path = QB_CHANGES_PATH) {
+                                 qb_changes_path = QB_CHANGES_PATH,
+                                 as_of_week = NULL,
+                                 cache_dir = CACHE_DIR_DEFAULT) {
 
-  # Layer 1: depth charts (primary)
-  starters <- .detect_starters_from_depth_charts(season = season)
+  # Layer 0 [2026-12-01]: last-game rule, in-season only (as_of_week >= 2)
+  lg <- .detect_starters_last_game(season = season, as_of_week = as_of_week,
+                                   cache_dir = cache_dir)
+
+  # Layer 1: depth charts (one snapshot; see .detect_starters_from_depth_charts)
+  starters <- .detect_starters_from_depth_charts(season = season,
+                                                 as_of_week = as_of_week)
+  if (nrow(lg) > 0L) {
+    starters <- dplyr::bind_rows(
+      lg,
+      if (!is.null(starters)) starters %>% dplyr::filter(!.data$team %in% lg$team) else NULL
+    )
+  }
 
   # Layer 2: roster fallback (whole-league or gap-fill)
   if (is.null(starters) || nrow(starters) == 0L) {
@@ -1461,12 +1672,26 @@ utils::globalVariables(c(
     }
   }
 
+  n_lg  <- sum(starters$starter_source == "last_game", na.rm = TRUE)
+  n_fb  <- sum(starters$starter_source == "fallback_season", na.rm = TRUE)
   n_dc  <- sum(starters$starter_source == "depth_chart", na.rm = TRUE)
   n_ros <- sum(starters$starter_source == "roster_fallback", na.rm = TRUE)
   n_csv <- sum(starters$starter_source == "csv_override", na.rm = TRUE)
   message(glue("    QB starters resolved: {nrow(starters)} teams ",
-               "({n_dc} depth chart, {n_ros} roster fallback, ",
+               "({n_lg} last game, {n_fb} injury fallback, ",
+               "{n_dc} depth chart, {n_ros} roster fallback, ",
                "{n_csv} CSV override)"))
+
+  # [2026-12-01] Starter names for R/31 (a starter missing from R/31's chart is
+  # inserted under this name) and for the console. nflreadr roster full_name.
+  ros <- tryCatch(nflreadr::load_rosters(seasons = season), error = function(e) NULL)
+  if (!is.null(ros) && all(c("gsis_id", "full_name") %in% names(ros))) {
+    nm <- ros %>% dplyr::filter(!is.na(.data$gsis_id)) %>%
+      dplyr::distinct(gsis_id, .keep_all = TRUE)
+    starters$starter_name <- nm$full_name[match(starters$starter_qb_id, nm$gsis_id)]
+  } else {
+    starters$starter_name <- NA_character_
+  }
 
   starters
 }
@@ -1514,7 +1739,8 @@ utils::globalVariables(c(
 .compute_qb_quality_index <- function(cache_dir = CACHE_DIR_DEFAULT,
                                        prior_season = SEASON - 1L,
                                        qb_changes_path = QB_CHANGES_PATH,
-                                       season = SEASON) {
+                                       season = SEASON,
+                                       as_of_week = NULL) {
 
   message(glue("  Computing QB quality from season {prior_season} pbp"))
 
@@ -1576,7 +1802,9 @@ utils::globalVariables(c(
   starters <- .resolve_qb_starters(
     season          = season,
     qb_stats_2025   = qb_stats_2025,
-    qb_changes_path = qb_changes_path
+    qb_changes_path = qb_changes_path,
+    as_of_week      = as_of_week,
+    cache_dir       = cache_dir
   )
 
   # If starter resolution returned nothing usable, degrade to neutral
@@ -1631,6 +1859,14 @@ utils::globalVariables(c(
                "{n_override} direct override(s), ",
                "{n_below} below-threshold neutral, ",
                "{length(missing_teams)} unresolved (also neutral)"))
+
+  # [2026-12-01] Carry which layer chose each starter, and his name.
+  qb_quality <- qb_quality %>%
+    dplyr::left_join(
+      starters %>% dplyr::select(team, starter_basis = starter_source,
+                                 dplyr::any_of("starter_name")),
+      by = "team"
+    )
 
   attr(qb_quality, "qb_stats_2025") <- qb_stats_2025
   qb_quality
@@ -2647,8 +2883,12 @@ project_team_volumes <- function(cache_dir = CACHE_DIR_DEFAULT,
     cache_dir       = cache_dir,
     qb_changes_path = qb_changes_path,
     prior_season    = season - 1L,
-    season          = season
+    season          = season,
+    as_of_week      = as_of_week
   )
+  # neutral_all() fallbacks carry no starter columns
+  if (!"starter_basis" %in% names(qb_quality)) qb_quality$starter_basis <- NA_character_
+  if (!"starter_name"  %in% names(qb_quality)) qb_quality$starter_name  <- NA_character_
   projected <- .apply_qb_quality_adjustment(
     blended    = blended,
     qb_quality = qb_quality
@@ -2715,7 +2955,8 @@ project_team_volumes <- function(cache_dir = CACHE_DIR_DEFAULT,
     # before output. Downstream R/32 uses qb_id as a QB1 starter consistency
     # check. One row per team, so this join does not fan out.
     dplyr::left_join(
-      qb_quality %>% dplyr::select(.data$team, .data$qb_id),
+      qb_quality %>% dplyr::select(.data$team, .data$qb_id,
+                                   starter_basis, starter_name),
       by = "team"
     ) %>%
     dplyr::select(
@@ -2729,6 +2970,7 @@ project_team_volumes <- function(cache_dir = CACHE_DIR_DEFAULT,
       .data$blended_pass_pg, .data$blended_rush_pg,
       .data$blended_plays_pg, .data$blended_proe,
       .data$qb_quality_score, .data$qb_id,
+      starter_basis, starter_name,
       .data$pass_sos_factor, .data$rush_sos_factor,
       .data$projected_pass_pg, .data$projected_rush_pg,
       .data$projected_plays_pg,
@@ -2741,6 +2983,20 @@ project_team_volumes <- function(cache_dir = CACHE_DIR_DEFAULT,
   # Committee QB rooms: fan flagged teams into one row per listed candidate,
   # each valued as a full-time starter (adds committee_group; NA elsewhere).
   committee <- .load_qb_committees(path = qb_committees_path, season = season)
+
+  # [2026-12-01] In-season, the starter step outranks the committee file: a
+  # committee team whose starter came from the last-game rule (or the CSV) is
+  # left as one row for that starter. Preseason is unchanged.
+  if (!is.null(as_of_week) && nrow(committee) > 0L) {
+    decided <- output$team[output$starter_basis %in%
+                             c("last_game", "fallback_season", "csv_override")]
+    dropped_comm <- intersect(unique(committee$team), decided)
+    if (length(dropped_comm) > 0L) {
+      message(glue("  Committee file ignored in-season for {paste(dropped_comm, collapse = ', ')}: ",
+                   "starter set by the starter step"))
+      committee <- committee %>% dplyr::filter(!.data$team %in% dropped_comm)
+    }
+  }
   committee_scored <- .score_committee_candidates(
     committee      = committee,
     qb_stats_2025  = attr(qb_quality, "qb_stats_2025"),

@@ -67,6 +67,19 @@
 #     status "Injured Reserve". Mapped to out_for_season here; R/35's
 #     OUT_FOR_SEASON_STATUSES never matches that pair (logged, not fixed here).
 #
+# QB ROLE  [2026-12-01, v5, fix queue item 1 Part 2]
+#   qb_role = "starter" for the QB R/30's starter step resolved for his team
+#   (last game, injury fallback, depth chart, roster, or CSV; see
+#   qb_starter_basis), "backup" for the other QBs on that team, "committee" on
+#   a team R/30 still fans by committee (preseason), NA for non-QBs. A flag,
+#   like playable: the band is not changed (Fork 3 A). The console prints the
+#   starter check: starters with no band (not in the R/29 pool, reported on its
+#   own), starters in the bands without the R/30 anchor (target 0), and, for
+#   information, teams where a backup's mu_base is above the starter's.
+#   R/65 still applies its own copy of the same rule for the DFS solve.
+#   The availability join + classification moved into
+#   .r59_classify_availability() so R/30 uses the same rules; unchanged here.
+#
 # QUANTILES
 #   low = p10, q1 = p25, q3 = p75, high = p90, p95 = p95. Under the measured
 #   right skew (RB/WR ~1.39) the p90 sits close to the Normal p90; the tail
@@ -87,7 +100,9 @@ source(here::here("R", "50_weekly_predictive_shape.R"))
 R59_RECON_PATH  <- here::here("data", "season2_cache", "s2_week15_reconciled_projections.rds")
 R59_SHAPE_PATH  <- SHAPE_CACHE_PATH            # from R/50: data/season2_cache/s3_weekly_shape_table.rds
 R59_OUTPUT_DIR  <- here::here("data", "season3_cache")
-R59_SCHEMA_TAG  <- "s3_r59_bands_v4"   # v4: mu_base, team_implied, vegas_shift, vegas_mode [2026-10-22]
+R59_SCHEMA_TAG  <- "s3_r59_bands_v5"   # v5: qb_role, qb_starter_basis [2026-12-01]; v4: mu_base, team_implied, vegas_shift, vegas_mode [2026-10-22]
+# [2026-12-01] R/30 output: carries each team's starter (qb_id, starter_basis)
+R59_TEAM_VOLUMES_PATH <- here::here("data", "season2_cache", "s2_week15_team_volumes.rds")
 R59_VEGAS_GATE_PATH <- here::here("data", "season3_cache", "s3_r68_offense_vegas.rds")
 R59_VEGAS_SCHEMA    <- "s3_r68_offense_vegas_v1"
 # Shared manual override, R/35 load_availability() contract. Final word.
@@ -287,6 +302,154 @@ R59_OUT_PREFIX_DEFAULT <- "s3_"
 }
 
 # ------------------------------------------------------------------------------
+# .r59_team_starters / .r59_starter_check  [2026-12-01, fix queue item 1 Part 2]
+# ------------------------------------------------------------------------------
+# R/30 rows: team, qb_id, starter_basis, committee_group. NULL (with a console
+# line) when the file is missing or predates the v3 schema; qb_role is then NA.
+.r59_team_starters <- function(path) {
+  if (is.null(path) || !file.exists(path)) {
+    message(glue("  QB roles OFF: no R/30 file at {basename(as.character(path))}"))
+    return(NULL)
+  }
+  tv <- tryCatch(readRDS(path), error = function(e) NULL)
+  if (is.null(tv) || !all(c("team", "qb_id") %in% names(tv))) {
+    message("  QB roles OFF: R/30 file unreadable or has no qb_id")
+    return(NULL)
+  }
+  if (!"starter_basis" %in% names(tv)) tv$starter_basis <- NA_character_
+  if (!"committee_group" %in% names(tv)) tv$committee_group <- NA_character_
+  message(glue("  QB roles from R/30 ({basename(path)}, ",
+               "mtime {format(file.mtime(path), '%Y-%m-%d %H:%M')}): ",
+               "{sum(is.na(tv$committee_group))} team starter(s), ",
+               "{dplyr::n_distinct(tv$team[!is.na(tv$committee_group)])} committee team(s)"))
+  tv %>% dplyr::select(team, qb_id, starter_basis, committee_group)
+}
+
+# Done check for the starter share. Target 0 on the second line. The first line
+# (starter has no band) is reported on its own: a starter R/29 never projects
+# cannot carry anything here (queued separately).
+.r59_starter_check <- function(df, solo) {
+  qbs <- df[df$position == "QB", , drop = FALSE]
+  has_anchor <- "qb_anchor_pass_ppg" %in% names(qbs)
+  chk <- solo %>%
+    dplyr::filter(!is.na(.data$qb_id)) %>%
+    dplyr::rowwise() %>%
+    dplyr::mutate(
+      in_bands = any(qbs$nfl_gsis_id %in% .data$qb_id & qbs$team == .data$team),
+      anchored = if (has_anchor) any(qbs$nfl_gsis_id %in% .data$qb_id &
+                                       qbs$team == .data$team &
+                                       !is.na(qbs$qb_anchor_pass_ppg)) else NA
+    ) %>%
+    dplyr::ungroup()
+  nf  <- chk %>% dplyr::filter(!.data$in_bands)
+  na_ <- chk %>% dplyr::filter(.data$in_bands, !.data$anchored %in% TRUE)
+  message(glue("\n  QB STARTER CHECK (R/30 starter vs who carries the starter's share)"))
+  message(glue("    teams with a resolved starter: {nrow(chk)} of {length(unique(solo$team))}"))
+  message(glue("    starter has no band (not in the R/29 pool): {nrow(nf)}",
+               "{if (nrow(nf) > 0) paste0(' (', paste(nf$team, nf$qb_id, sep = ' ', collapse = '; '), ')') else ''}"))
+  if (has_anchor) {
+    message(glue("    starter in bands WITHOUT the starter's share (no R/30 anchor): ",
+                 "{nrow(na_)} (target 0)",
+                 "{if (nrow(na_) > 0) paste0(' (', paste(na_$team, collapse = ', '), ')') else ''}"))
+  } else {
+    message("    anchor check skipped: reconciled file has no qb_anchor_pass_ppg")
+  }
+  # Information only: a backup whose mean is above his team's starter.
+  st_mu <- qbs %>%
+    dplyr::inner_join(solo %>% dplyr::select(team, qb_id), by = c("team", "nfl_gsis_id" = "qb_id")) %>%
+    dplyr::select(team, starter_mu = mu_base)
+  above <- qbs %>%
+    dplyr::anti_join(solo %>% dplyr::select(team, qb_id), by = c("team", "nfl_gsis_id" = "qb_id")) %>%
+    dplyr::inner_join(st_mu, by = "team") %>%
+    dplyr::filter(.data$mu_base > .data$starter_mu)
+  message(glue("    info: teams where a backup's mu_base is above the starter's: ",
+               "{dplyr::n_distinct(above$team)}"))
+  if (nrow(above) > 0) {
+    print(above %>% dplyr::transmute(team, backup = player_name, backup_mu = round(mu_base, 2),
+                                     starter_mu = round(starter_mu, 2), availability) %>%
+            dplyr::arrange(team), n = Inf)
+  }
+  invisible(chk)
+}
+
+# ------------------------------------------------------------------------------
+# .r59_classify_availability  [2026-12-01]
+# ------------------------------------------------------------------------------
+# The join + classification run_weekly_bands() has always applied, moved
+# verbatim into a function so R/30's starter rule (.r30_qb_availability) uses
+# the same rules instead of a copy. Behaviour in run_weekly_bands() unchanged.
+#
+# @param df Tibble with nfl_gsis_id, player_name, position, on_bye.
+# @param av List from .r59_availability().
+# @return df with sleeper_*, report_status, practice_status, override_*,
+#   availability_inferred, availability, avail_source, playable added.
+.r59_classify_availability <- function(df, av) {
+  if (!is.null(av$sleeper)) {
+    df <- df %>% dplyr::left_join(av$sleeper, by = "nfl_gsis_id", na_matches = "never")
+  } else {
+    df$sleeper_status <- NA_character_; df$sleeper_injury <- NA_character_
+  }
+  # Name+position fallback for rows the gsis join left NA
+  df$sleeper_match <- dplyr::if_else(!is.na(df$sleeper_status), "gsis", NA_character_)
+  if (!is.null(av$sleeper_by_name)) {
+    df <- df %>%
+      dplyr::mutate(nm_key = paste0(.r59_norm_name(.data$player_name), "|",
+                                    toupper(as.character(.data$position)))) %>%
+      dplyr::left_join(av$sleeper_by_name, by = "nm_key") %>%
+      dplyr::mutate(
+        use_nm = is.na(sleeper_status) & !is.na(sleeper_status_nm),
+        sleeper_status = dplyr::if_else(use_nm, sleeper_status_nm, sleeper_status),
+        sleeper_injury = dplyr::if_else(use_nm, sleeper_injury_nm, sleeper_injury),
+        sleeper_match  = dplyr::if_else(use_nm, "name_position", sleeper_match)
+      ) %>%
+      dplyr::select(-nm_key, -sleeper_status_nm, -sleeper_injury_nm, -use_nm)
+    message(glue("  Sleeper match: gsis {sum(df$sleeper_match %in% 'gsis')}, ",
+                 "name+position {sum(df$sleeper_match %in% 'name_position')}, ",
+                 "unmatched {sum(is.na(df$sleeper_match))}"))
+  }
+  if (!is.null(av$injuries)) {
+    df <- df %>% dplyr::left_join(av$injuries, by = "nfl_gsis_id", na_matches = "never")
+  } else {
+    df$report_status <- NA_character_
+  }
+  if (!"practice_status" %in% names(df)) df$practice_status <- NA_character_
+  if (!is.null(av$overrides)) {
+    df <- df %>% dplyr::left_join(av$overrides, by = "nfl_gsis_id", na_matches = "never")
+  } else {
+    df$override_status <- NA_character_; df$override_return_week <- NA_integer_
+  }
+
+  df <- df %>%
+    dplyr::mutate(
+      availability_inferred = dplyr::case_when(
+        on_bye %in% TRUE ~ "bye",
+        sleeper_status %in% R59_OUT_FOR_SEASON_STATUSES ~ "out_for_season",
+        !is.na(sleeper_status) & sleeper_status != "Active" &
+          sleeper_injury %in% R59_SEASON_INJURY_STATUSES ~ "out_for_season",
+        !is.na(sleeper_status) & sleeper_status != "Active" ~ paste0("status:", sleeper_status),
+        sleeper_injury %in% R59_OUT_THIS_WEEK_INJURY ~ "out_week",
+        report_status %in% c("Out", "Doubtful") ~ "out_week",
+        sleeper_injury %in% "Questionable" | report_status %in% "Questionable" ~ "questionable",
+        TRUE ~ "active"
+      ),
+      # Manual override is the final word, except a bye is a bye.
+      availability = dplyr::case_when(
+        on_bye %in% TRUE ~ "bye",
+        !is.na(override_status) ~ override_status,
+        TRUE ~ availability_inferred
+      ),
+      avail_source = dplyr::case_when(
+        on_bye %in% TRUE ~ "schedule",
+        !is.na(override_status) ~ "manual_override",
+        !is.na(sleeper_match) | !is.na(report_status) ~ "inferred",
+        TRUE ~ "no_feed"
+      ),
+      playable = availability %in% c("active", "questionable")
+    )
+  df
+}
+
+# ------------------------------------------------------------------------------
 # run_weekly_bands
 # ------------------------------------------------------------------------------
 run_weekly_bands <- function(week,
@@ -299,7 +462,8 @@ run_weekly_bands <- function(week,
                              print_top = 12L,
                              out_prefix = R59_OUT_PREFIX_DEFAULT,
                              vegas_gate_path = R59_VEGAS_GATE_PATH,
-                             vegas_scoring_key = NULL) {
+                             vegas_scoring_key = NULL,
+                             team_volumes_path = R59_TEAM_VOLUMES_PATH) {
 
   week   <- as.integer(week)
   season <- as.integer(season)
@@ -430,70 +594,34 @@ run_weekly_bands <- function(week,
   }
 
   # ---- availability join (flag only; band left intact) ----
-  if (!is.null(av$sleeper)) {
-    df <- df %>% dplyr::left_join(av$sleeper, by = "nfl_gsis_id", na_matches = "never")
-  } else {
-    df$sleeper_status <- NA_character_; df$sleeper_injury <- NA_character_
-  }
-  # Name+position fallback for rows the gsis join left NA
-  df$sleeper_match <- dplyr::if_else(!is.na(df$sleeper_status), "gsis", NA_character_)
-  if (!is.null(av$sleeper_by_name)) {
-    df <- df %>%
-      dplyr::mutate(nm_key = paste0(.r59_norm_name(.data$player_name), "|",
-                                    toupper(as.character(.data$position)))) %>%
-      dplyr::left_join(av$sleeper_by_name, by = "nm_key") %>%
-      dplyr::mutate(
-        use_nm = is.na(sleeper_status) & !is.na(sleeper_status_nm),
-        sleeper_status = dplyr::if_else(use_nm, sleeper_status_nm, sleeper_status),
-        sleeper_injury = dplyr::if_else(use_nm, sleeper_injury_nm, sleeper_injury),
-        sleeper_match  = dplyr::if_else(use_nm, "name_position", sleeper_match)
-      ) %>%
-      dplyr::select(-nm_key, -sleeper_status_nm, -sleeper_injury_nm, -use_nm)
-    message(glue("  Sleeper match: gsis {sum(df$sleeper_match %in% 'gsis')}, ",
-                 "name+position {sum(df$sleeper_match %in% 'name_position')}, ",
-                 "unmatched {sum(is.na(df$sleeper_match))}"))
-  }
-  if (!is.null(av$injuries)) {
-    df <- df %>% dplyr::left_join(av$injuries, by = "nfl_gsis_id", na_matches = "never")
-  } else {
-    df$report_status <- NA_character_
-  }
-  if (!"practice_status" %in% names(df)) df$practice_status <- NA_character_
-  if (!is.null(av$overrides)) {
-    df <- df %>% dplyr::left_join(av$overrides, by = "nfl_gsis_id", na_matches = "never")
-  } else {
-    df$override_status <- NA_character_; df$override_return_week <- NA_integer_
-  }
-
-  df <- df %>%
-    dplyr::mutate(
-      availability_inferred = dplyr::case_when(
-        on_bye %in% TRUE ~ "bye",
-        sleeper_status %in% R59_OUT_FOR_SEASON_STATUSES ~ "out_for_season",
-        !is.na(sleeper_status) & sleeper_status != "Active" &
-          sleeper_injury %in% R59_SEASON_INJURY_STATUSES ~ "out_for_season",
-        !is.na(sleeper_status) & sleeper_status != "Active" ~ paste0("status:", sleeper_status),
-        sleeper_injury %in% R59_OUT_THIS_WEEK_INJURY ~ "out_week",
-        report_status %in% c("Out", "Doubtful") ~ "out_week",
-        sleeper_injury %in% "Questionable" | report_status %in% "Questionable" ~ "questionable",
-        TRUE ~ "active"
-      ),
-      # Manual override is the final word, except a bye is a bye.
-      availability = dplyr::case_when(
-        on_bye %in% TRUE ~ "bye",
-        !is.na(override_status) ~ override_status,
-        TRUE ~ availability_inferred
-      ),
-      avail_source = dplyr::case_when(
-        on_bye %in% TRUE ~ "schedule",
-        !is.na(override_status) ~ "manual_override",
-        !is.na(sleeper_match) | !is.na(report_status) ~ "inferred",
-        TRUE ~ "no_feed"
-      ),
-      playable = availability %in% c("active", "questionable")
-    )
+  df <- .r59_classify_availability(df, av)
   n_ov <- sum(df$avail_source == "manual_override")
   if (n_ov > 0) message(glue("  {n_ov} row(s) set by manual override"))
+
+  # ---- [2026-12-01] QB role from R/30's starter step (flag only) ----
+  # Fork 3 A, fix queue item 1 Part 2: the band is left intact, the same way
+  # availability is a flag and not a mean change. qb_role is "starter" for the
+  # QB R/30 resolved for his team, "backup" for every other QB on a team with
+  # a resolved starter, "committee" on a team R/30 still fans by committee,
+  # NA for non-QBs or when the R/30 file is missing or unreadable.
+  # (r30_st, not st: st is the R/50 shape table, read again at output time)
+  r30_st <- .r59_team_starters(team_volumes_path)
+  df$qb_role <- NA_character_
+  df$qb_starter_basis <- NA_character_
+  if (!is.null(r30_st)) {
+    is_qb <- df$position == "QB"
+    solo  <- r30_st[is.na(r30_st$committee_group), , drop = FALSE]
+    comm_teams <- unique(r30_st$team[!is.na(r30_st$committee_group)])
+    df$qb_starter_basis[is_qb] <- solo$starter_basis[match(df$team[is_qb], solo$team)]
+    df$qb_role[is_qb] <- dplyr::case_when(
+      df$team[is_qb] %in% comm_teams                          ~ "committee",
+      !df$team[is_qb] %in% solo$team                         ~ NA_character_,
+      df$nfl_gsis_id[is_qb] %in% solo$qb_id &
+        df$team[is_qb] == solo$team[match(df$nfl_gsis_id[is_qb], solo$qb_id)] ~ "starter",
+      TRUE                                                   ~ "backup"
+    )
+    .r59_starter_check(df, solo)
+  }
 
   out <- df %>%
     dplyr::transmute(
@@ -502,6 +630,7 @@ run_weekly_bands <- function(week,
       availability, playable, avail_source, availability_inferred,
       sleeper_status, sleeper_injury, sleeper_match, report_status, practice_status,
       override_return_week,
+      qb_role, qb_starter_basis,
       prior_source,
       ytd_n           = if ("ytd_n" %in% names(df)) ytd_n else NA_integer_,
       ytd_weight_mode = if ("ytd_weight_mode" %in% names(df)) ytd_weight_mode else NA_character_,
