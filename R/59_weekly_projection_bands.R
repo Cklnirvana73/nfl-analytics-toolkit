@@ -80,6 +80,23 @@
 #   The availability join + classification moved into
 #   .r59_classify_availability() so R/30 uses the same rules; unchanged here.
 #
+# FRIDAY REPORT PRECEDENCE  [2026-12-02, v6, fix queue item 2]
+#   Order: bye; Sleeper out-for-season (IR, PUP, NFI, Sus); the official
+#   injury report once that team's game statuses have posted (Out or Doubtful
+#   = out_week, Questionable = questionable, listed with no game status =
+#   active); then Sleeper's weekly fields. The manual override CSV still has
+#   the final word. "Posted" is per team: at least one Out/Doubtful/
+#   Questionable on that team's report for the week. Midweek every injured
+#   player is listed with practice notes and no game status, so without the
+#   per-team test "listed, no status" would clear Sleeper-Out players.
+#   Why: labels disagreed with reporting for 3 players in week 9 and 5 in
+#   week 10 (Sleeper reads stricter than beat reporting; the plan to let the
+#   Friday report outrank it was stated in four columns).
+#   avail_source = "injury_report" when the report decided the label.
+#   Before writing, the week's existing bands file on disk is compared and
+#   every player whose availability changed is printed (the Friday-vs-Tuesday
+#   check). R/30's starter step uses the same rules.
+#
 # QUANTILES
 #   low = p10, q1 = p25, q3 = p75, high = p90, p95 = p95. Under the measured
 #   right skew (RB/WR ~1.39) the p90 sits close to the Normal p90; the tail
@@ -100,7 +117,7 @@ source(here::here("R", "50_weekly_predictive_shape.R"))
 R59_RECON_PATH  <- here::here("data", "season2_cache", "s2_week15_reconciled_projections.rds")
 R59_SHAPE_PATH  <- SHAPE_CACHE_PATH            # from R/50: data/season2_cache/s3_weekly_shape_table.rds
 R59_OUTPUT_DIR  <- here::here("data", "season3_cache")
-R59_SCHEMA_TAG  <- "s3_r59_bands_v5"   # v5: qb_role, qb_starter_basis [2026-12-01]; v4: mu_base, team_implied, vegas_shift, vegas_mode [2026-10-22]
+R59_SCHEMA_TAG  <- "s3_r59_bands_v6"   # v6: Friday report precedence, avail_source "injury_report" [2026-12-02]; v5: qb_role, qb_starter_basis [2026-12-01]; v4: mu_base, team_implied, vegas_shift, vegas_mode [2026-10-22]
 # [2026-12-01] R/30 output: carries each team's starter (qb_id, starter_basis)
 R59_TEAM_VOLUMES_PATH <- here::here("data", "season2_cache", "s2_week15_team_volumes.rds")
 R59_VEGAS_GATE_PATH <- here::here("data", "season3_cache", "s3_r68_offense_vegas.rds")
@@ -261,11 +278,25 @@ R59_OUT_PREFIX_DEFAULT <- "s3_"
     inj <- inj %>%
       dplyr::filter(.data$week == !!week) %>%
       dplyr::mutate(gsis_id = trimws(.data$gsis_id)) %>%
-      dplyr::filter(!is.na(.data$gsis_id)) %>%
+      dplyr::filter(!is.na(.data$gsis_id))
+    # [2026-12-02] A team's report counts as posted once it carries at least
+    # one game status. Without a team column, a row's own status decides.
+    final_teams <- if ("team" %in% names(inj)) {
+      unique(inj$team[!is.na(inj$report_status)])
+    } else character()
+    inj <- inj %>%
+      dplyr::mutate(
+        report_listed = TRUE,
+        report_final  = if ("team" %in% names(inj)) .data$team %in% final_teams
+                        else !is.na(.data$report_status)
+      ) %>%
       dplyr::distinct(gsis_id, .keep_all = TRUE) %>%
       dplyr::select(nfl_gsis_id = gsis_id, report_status,
-                    dplyr::any_of("practice_status"))
-    message(glue("  Injury report week {week}: {nrow(inj)} players listed"))
+                    dplyr::any_of("practice_status"),
+                    report_listed, report_final)
+    message(glue("  Injury report week {week}: {nrow(inj)} players listed; ",
+                 "game statuses posted for {length(final_teams)} team(s)",
+                 "{if (length(final_teams) > 0) paste0(' (', paste(sort(final_teams), collapse = ', '), ')') else ''}"))
   } else {
     message(glue("  Injury report for week {week} unavailable; report_status left NA"))
     inj <- NULL
@@ -299,6 +330,38 @@ R59_OUT_PREFIX_DEFAULT <- "s3_"
   }
 
   list(sleeper = sl, sleeper_by_name = sl_by_name, injuries = inj, overrides = ov)
+}
+
+# ------------------------------------------------------------------------------
+# .r59_label_diff  [2026-12-02, fix queue item 2]
+# ------------------------------------------------------------------------------
+# Compares this run's availability with the same week's bands file already on
+# disk (usually Tuesday's), before anything is written. Prints the count and
+# every player whose label changed. Read only.
+.r59_label_diff <- function(out, prev_path) {
+  if (!file.exists(prev_path)) {
+    message(glue("\n  Availability vs file on disk: no earlier {basename(prev_path)}"))
+    return(invisible(NULL))
+  }
+  prev <- tryCatch(readRDS(prev_path), error = function(e) NULL)
+  if (is.null(prev) || !all(c("player_uid", "availability") %in% names(prev))) {
+    message("\n  Availability vs file on disk: earlier file unreadable or has no availability")
+    return(invisible(NULL))
+  }
+  d <- out %>%
+    dplyr::select(player_uid, player_name, position, team,
+                  new = availability, new_source = avail_source) %>%
+    dplyr::inner_join(prev %>% dplyr::select(player_uid, old = availability),
+                      by = "player_uid") %>%
+    dplyr::filter(.data$old != .data$new)
+  message(glue("\n  Availability vs {basename(prev_path)} ",
+               "(written {format(file.mtime(prev_path), '%a %Y-%m-%d %H:%M')}): ",
+               "{nrow(d)} label(s) changed"))
+  if (nrow(d) > 0) {
+    print(d %>% dplyr::arrange(.data$position, .data$team) %>%
+            dplyr::select(player_name, position, team, old, new, new_source), n = Inf)
+  }
+  invisible(d)
 }
 
 # ------------------------------------------------------------------------------
@@ -413,6 +476,10 @@ R59_OUT_PREFIX_DEFAULT <- "s3_"
     df$report_status <- NA_character_
   }
   if (!"practice_status" %in% names(df)) df$practice_status <- NA_character_
+  # [2026-12-02] Not listed (or no report) = FALSE, so the report rows below
+  # only fire for players on a posted report.
+  df$report_listed <- if ("report_listed" %in% names(df)) dplyr::coalesce(df$report_listed, FALSE) else FALSE
+  df$report_final  <- if ("report_final"  %in% names(df)) dplyr::coalesce(df$report_final,  FALSE) else FALSE
   if (!is.null(av$overrides)) {
     df <- df %>% dplyr::left_join(av$overrides, by = "nfl_gsis_id", na_matches = "never")
   } else {
@@ -426,6 +493,10 @@ R59_OUT_PREFIX_DEFAULT <- "s3_"
         sleeper_status %in% R59_OUT_FOR_SEASON_STATUSES ~ "out_for_season",
         !is.na(sleeper_status) & sleeper_status != "Active" &
           sleeper_injury %in% R59_SEASON_INJURY_STATUSES ~ "out_for_season",
+        # [2026-12-02] Posted official report outranks Sleeper's weekly fields.
+        report_listed & report_final & report_status %in% c("Out", "Doubtful") ~ "out_week",
+        report_listed & report_final & report_status %in% "Questionable" ~ "questionable",
+        report_listed & report_final ~ "active",
         !is.na(sleeper_status) & sleeper_status != "Active" ~ paste0("status:", sleeper_status),
         sleeper_injury %in% R59_OUT_THIS_WEEK_INJURY ~ "out_week",
         report_status %in% c("Out", "Doubtful") ~ "out_week",
@@ -441,6 +512,8 @@ R59_OUT_PREFIX_DEFAULT <- "s3_"
       avail_source = dplyr::case_when(
         on_bye %in% TRUE ~ "schedule",
         !is.na(override_status) ~ "manual_override",
+        report_listed & report_final &
+          availability_inferred != "out_for_season" ~ "injury_report",
         !is.na(sleeper_match) | !is.na(report_status) ~ "inferred",
         TRUE ~ "no_feed"
       ),
@@ -658,6 +731,9 @@ run_weekly_bands <- function(week,
       built_at     = Sys.time()
     ) %>%
     dplyr::arrange(dplyr::desc(.data$mu))
+
+  # ---- [2026-12-02] availability vs the week's file already on disk ----
+  .r59_label_diff(out, .r59_out_path(week, "rds", out_prefix))
 
   # ---- availability diagnostics ----
   message("\n  Availability (all positions):")

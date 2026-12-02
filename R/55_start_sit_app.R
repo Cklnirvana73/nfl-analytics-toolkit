@@ -60,7 +60,21 @@
 # known to run near 10. They are deliberately NOT re-tuned here. Retune them in
 # R/36 off real lineups, not off this app's display.
 #
-# SCHEMA TAG: s3_r55_app_v5
+# AVAILABILITY  [2026-12-02, v6, fix queue item 2]
+# --------------------------------------------------
+# Through v5 this app never passed availability to optimize_lineup(), so R/35
+# treated every rostered player as active (Ricky Pearsall, IR, was suggested
+# as a week 6 start). Each Run now calls R/35's load_availability() on its
+# live path, which applies R/59's rules: Sleeper status by gsis with a
+# name+position fallback, the official injury report once that team's game
+# statuses post, and data/season3_cache/availability_overrides.csv. Out and
+# IR players leave the lineup and the alternatives and are listed on the Out
+# tab. Questionable players stay eligible and carry Q in the `injury` column.
+# Freshness: the Sleeper table is the one loaded at app startup (24h cache in
+# R/19), so relaunch the app after Friday's injury news. The injury report is
+# pulled on every Run.
+#
+# SCHEMA TAG: s3_r55_app_v6
 # ==============================================================================
 
 library(shiny)
@@ -77,7 +91,7 @@ if (!exists("get_nfl_state")) {
   source(here::here("R", "19_sleeper_api.R"))
 }
 
-SCHEMA_TAG_APP <- "s3_r55_app_v5"
+SCHEMA_TAG_APP <- "s3_r55_app_v6"
 
 # The Sleeper account whose leagues populate the dropdown.
 APP_SLEEPER_USERNAME <- Sys.getenv("SLEEPER_USERNAME")
@@ -109,7 +123,7 @@ APP_DEF_PROJ_PATH   <- here::here("data", "season2_cache",
 #   - the alternative columns are alt_player / alt_adj_proj / alt_source, not
 #     best_alternative.
 #   - p_vs_next and pick_clarity are not emitted by R/36 at all.
-STARTER_COLS <- c("slot", "player_name", "position", "team", "opponent",
+STARTER_COLS <- c("slot", "player_name", "position", "team", "injury", "opponent",
                   "on_bye", "base_proj", "matchup_factor", "adj_proj",
                   "sigma_s", "sigma_source", "p_start_correct", "call",
                   "stakes", "avg_miss", "expected_regret", "confidence_flag",
@@ -121,10 +135,14 @@ STARTER_COLS <- c("slot", "player_name", "position", "team", "opponent",
 # The bench frame comes from R/35 and carries the valuation columns rather than
 # the UQ ones. is_available matters here: an unavailable bench player is not an
 # eligible alternative, which is why a slot can score NA.
-BENCH_COLS <- c("player_name", "position", "team", "opponent", "on_bye",
+BENCH_COLS <- c("player_name", "position", "team", "injury", "opponent", "on_bye",
                 "base_proj", "adj_proj", "lower_80", "upper_80",
                 "boom_probability", "bust_probability", "adjusted_vorp",
                 "is_available", "availability_status")
+
+# [2026-12-02] Rostered players the availability gate removed this week.
+OUT_COLS <- c("player_name", "position", "team", "injury", "availability_status",
+              "avail_detail", "avail_source", "base_proj")
 
 DEF_COLS <- c("player_name", "team", "opponent", "adj_proj", "sigma_s",
               "sigma_source", "is_available", "p_start_correct", "call",
@@ -234,10 +252,16 @@ run_league_start_sit <- function(shared, league_id, user_roster_id, week,
   # slots and flex count, all of which live in src$config.
   vorp <- compute_vorp_rankings(shared$reconciled, src$config)
 
+  # [2026-12-02] Live availability (R/35 -> R/59 rules) for the projected
+  # pool. Without it R/35 treats every rostered player as active.
+  avail <- load_availability(src, week = week, players = shared$reconciled,
+                             season = APP_SEASON)
+
   lineup <- optimize_lineup(
     src, shared$reconciled, vorp, shared$def_proj,
-    week        = week,
-    dvp         = shared$dvp,
+    week         = week,
+    availability = avail,
+    dvp          = shared$dvp,
     def_factors = shared$def_factors,
     season      = APP_SEASON,
     save_output = FALSE
@@ -259,6 +283,7 @@ run_league_start_sit <- function(shared, league_id, user_roster_id, week,
   list(
     source   = src,
     vorp     = vorp,
+    avail    = avail,
     lineup   = lineup,
     uq       = uq,
     elapsed  = as.numeric(difftime(Sys.time(), t0, units = "secs"))
@@ -276,6 +301,19 @@ run_league_start_sit <- function(shared, league_id, user_roster_id, week,
   num  <- vapply(out, is.numeric, logical(1))
   out[num] <- lapply(out[num], function(x) round(x, digits))
   out
+}
+
+
+# [2026-12-02] Attach the injury tag (Q / OUT / IR) and the R/59 label by
+# nfl_gsis_id, for display only.
+.with_injury <- function(df, avail) {
+  if (is.null(df) || nrow(df) == 0L || is.null(avail) ||
+      !"nfl_gsis_id" %in% names(df)) return(df)
+  df %>%
+    dplyr::select(-dplyr::any_of(c("injury", "avail_detail", "avail_source"))) %>%
+    dplyr::left_join(avail %>% dplyr::select(nfl_gsis_id, injury, avail_detail,
+                                             avail_source),
+                     by = "nfl_gsis_id", na_matches = "never")
 }
 
 
@@ -332,6 +370,8 @@ run_start_sit_app <- function(shared = NULL) {
     tabsetPanel(
       tabPanel("Starters",    br(), tableOutput("starters")),
       tabPanel("Bench",       br(), tableOutput("bench")),
+      tabPanel("Out",         br(), textOutput("out_note"),
+                              br(), tableOutput("out")),
       tabPanel("DEF",         br(), br(), textOutput("def_note"),
                               br(), tableOutput("def")),
       tabPanel("Diagnostics", br(), verbatimTextOutput("diag"))
@@ -405,12 +445,26 @@ run_start_sit_app <- function(shared = NULL) {
 
     output$starters <- renderTable({
       res <- result(); req(res)
-      .display_table(res$uq$starters, STARTER_COLS)
+      .display_table(.with_injury(res$uq$starters, res$avail), STARTER_COLS)
     })
 
     output$bench <- renderTable({
       res <- result(); req(res)
-      .display_table(res$lineup$bench, BENCH_COLS)
+      .display_table(.with_injury(res$lineup$bench, res$avail), BENCH_COLS)
+    })
+
+    # [2026-12-02] Rostered players removed by the availability gate.
+    output$out_note <- renderText({
+      res <- result(); req(res)
+      n <- if (is.null(res$lineup$unavailable)) 0L else nrow(res$lineup$unavailable)
+      if (n == 0L) "No rostered player is out this week." else
+        glue("{n} rostered player(s) out this week or for the season; ",
+             "not eligible to start or as alternatives.")
+    })
+
+    output$out <- renderTable({
+      res <- result(); req(res)
+      .display_table(.with_injury(res$lineup$unavailable, res$avail), OUT_COLS)
     })
 
     # R/36 only returns a def_streaming element when the DEF slot is OPEN. With
@@ -516,6 +570,19 @@ run_start_sit_app <- function(shared = NULL) {
       cat("  DEF rows:",
           if (is.null(res$uq$def_streaming)) 0L else nrow(res$uq$def_streaming),
           "\n")
+
+      # [2026-12-02] Availability source and counts, so a silent fallback to the
+      # Sleeper-only path (or a missing feed) shows up here.
+      cat("\navailability (projected pool)\n")
+      if (!is.null(res$avail) && nrow(res$avail) > 0L) {
+        print(table(res$avail$availability_status, useNA = "ifany"))
+        cat("  source:\n"); print(table(res$avail$avail_source, useNA = "ifany"))
+        cat("  questionable (Q):", sum(res$avail$injury %in% "Q"), "\n")
+      } else {
+        cat("  (no availability table; every player treated as active)\n")
+      }
+      cat("  rostered out:",
+          if (is.null(res$lineup$unavailable)) 0L else nrow(res$lineup$unavailable), "\n")
 
       cat("\nweek risk score:", res$uq$week_risk_score %||% NA, "\n")
       cat("  (summed from the EXCLUSIVE expected_regret column only;",

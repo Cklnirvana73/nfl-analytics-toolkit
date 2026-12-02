@@ -160,7 +160,7 @@ if (!exists("get_all_sleeper_players")) {
 # ------------------------------------------------------------------------------
 
 SEASON <- 2026L
-SCHEMA_TAG_LINEUP <- "s3_r35_lineup_v3"
+SCHEMA_TAG_LINEUP <- "s3_r35_lineup_v4"   # v4: live availability through R/59 [2026-12-02]
 
 # Offensive positions we project (DEF handled as a pseudo-player).
 LINEUP_OFFENSE_POSITIONS <- c("QB", "RB", "WR", "TE")
@@ -507,13 +507,33 @@ build_league_source <- function(league_id = NULL,
 #'   otherwise
 #'        -> "active"
 #'
+#' LIVE PATH [2026-12-02, v4, fix queue item 2]. When `week` is supplied the
+#' status comes from R/59's availability rules (.r59_availability +
+#' .r59_classify_availability): Sleeper status by gsis with a name+position
+#' fallback, the official injury report (outranking Sleeper once that team's
+#' game statuses post), and data/season3_cache/availability_overrides.csv.
+#' The Sleeper-only path below is kept for calls without a week. It matched on
+#' gsis only, and Sleeper carries a gsis for about a third of its rows, so a
+#' player with none (Ricky Pearsall, IR, week 6) read as active; and R/55 never
+#' passed availability at all. R/59 labels map to R/35's: out_for_season stays,
+#' out_week and any other inactive status -> out_week, questionable and active
+#' -> active with injury "Q" for questionable. A league roster IR slot still
+#' forces out_for_season.
+#'
 #' @param source A league_source from build_league_source().
 #' @param availability_path Character or NULL. CSV with columns gsis_id, status
 #'   (one of active/out_week/out_for_season), and optional return_week. Overrides
 #'   the inferred status for any matching gsis_id.
-#' @return Tibble: nfl_gsis_id, availability_status, return_week, avail_source.
+#' @param week Integer or NULL. Supplied: live path through R/59.
+#' @param players Tibble or NULL with nfl_gsis_id, player_name, position (the
+#'   projected pool, e.g. R/32 reconciled). NULL: the league source's Sleeper
+#'   table rows that carry a gsis id.
+#' @param season Integer or NULL (default source$season).
+#' @return Tibble: nfl_gsis_id, availability_status, return_week, avail_source,
+#'   injury, avail_detail (the R/59 label; NA on the Sleeper-only path).
 #' @export
-load_availability <- function(source, availability_path = NULL) {
+load_availability <- function(source, availability_path = NULL,
+                              week = NULL, players = NULL, season = NULL) {
 
   if (!inherits(source, "league_source")) {
     stop("source must be a league_source (use build_league_source()).",
@@ -526,7 +546,14 @@ load_availability <- function(source, availability_path = NULL) {
     dplyr::pull(nfl_gsis_id) %>%
     unique()
 
-  inferred <- source$players %>%
+  # [2026-12-02] Live path through R/59 when a week is given.
+  inferred <- NULL
+  if (!is.null(week)) {
+    inferred <- .r35_live_availability(source, week = week, players = players,
+                                       season = season %||% source$season,
+                                       reserve_gsis = reserve_gsis)
+  }
+  if (is.null(inferred)) inferred <- source$players %>%
     dplyr::filter(!is.na(nfl_gsis_id)) %>%
     dplyr::distinct(nfl_gsis_id, .keep_all = TRUE) %>%
     dplyr::transmute(
@@ -540,9 +567,12 @@ load_availability <- function(source, availability_path = NULL) {
         TRUE       ~ "active"
       ),
       return_week  = NA_integer_,
-      avail_source = "sleeper_inferred"
+      avail_source = "sleeper_inferred",
+      injury       = NA_character_,
+      avail_detail = NA_character_
     ) %>%
-    dplyr::select(nfl_gsis_id, availability_status, return_week, avail_source)
+    dplyr::select(nfl_gsis_id, availability_status, return_week, avail_source,
+                  injury, avail_detail)
 
   # Manual override (authoritative final word).
   if (!is.null(availability_path) && file.exists(availability_path)) {
@@ -560,7 +590,9 @@ load_availability <- function(source, availability_path = NULL) {
           } else {
             NA_integer_
           },
-          avail_source       = "manual_override"
+          avail_source       = "manual_override",
+          injury             = NA_character_,
+          avail_detail       = NA_character_
         )
       inferred <- inferred %>%
         dplyr::filter(!nfl_gsis_id %in% ov$nfl_gsis_id) %>%
@@ -569,6 +601,77 @@ load_availability <- function(source, availability_path = NULL) {
   }
 
   inferred
+}
+
+# ------------------------------------------------------------------------------
+# .r35_live_availability  [2026-12-02, fix queue item 2]
+# ------------------------------------------------------------------------------
+#' Availability through R/59's rules, mapped to R/35's labels
+#'
+#' Sources R/59 on first use. Returns NULL (and the caller falls back to the
+#' Sleeper-only path, with a console line) if R/59 cannot be loaded.
+#' @keywords internal
+.r35_live_availability <- function(source, week, players = NULL, season,
+                                   reserve_gsis = character()) {
+  if (!exists(".r59_classify_availability", mode = "function")) {
+    ok <- tryCatch({
+      source(here::here("R", "59_weekly_projection_bands.R"))
+      TRUE
+    }, error = function(e) {
+      message(glue("  Live availability unavailable (R/59: {conditionMessage(e)}); ",
+                   "using the Sleeper-only path"))
+      FALSE
+    })
+    if (!ok) return(NULL)
+  }
+
+  pl <- if (!is.null(players)) players else source$players
+  need <- c("nfl_gsis_id", "player_name", "position")
+  if (!all(need %in% names(pl))) {
+    message("  Live availability: player table lacks nfl_gsis_id/player_name/position; ",
+            "using the Sleeper-only path")
+    return(NULL)
+  }
+  df <- pl %>%
+    dplyr::filter(!is.na(.data$nfl_gsis_id)) %>%
+    dplyr::distinct(nfl_gsis_id, .keep_all = TRUE) %>%
+    dplyr::transmute(nfl_gsis_id = as.character(.data$nfl_gsis_id),
+                     player_name = .data$player_name,
+                     position    = .data$position,
+                     on_bye      = FALSE)
+
+  av  <- .r59_availability(as.integer(season), as.integer(week))
+  cls <- .r59_classify_availability(df, av)
+
+  out <- cls %>%
+    dplyr::transmute(
+      nfl_gsis_id,
+      avail_detail = .data$availability,
+      availability_status = dplyr::case_when(
+        .data$nfl_gsis_id %in% reserve_gsis          ~ "out_for_season",
+        .data$availability == "out_for_season"       ~ "out_for_season",
+        .data$availability == "out_week"             ~ "out_week",
+        startsWith(.data$availability, "status:")    ~ "out_week",
+        TRUE                                         ~ "active"
+      ),
+      injury = dplyr::case_when(
+        .data$availability_status == "out_for_season" ~ "IR",
+        .data$availability_status == "out_week"       ~ "OUT",
+        .data$availability == "questionable"          ~ "Q",
+        TRUE                                          ~ NA_character_
+      ),
+      return_week  = if ("override_return_week" %in% names(cls))
+                       as.integer(.data$override_return_week) else NA_integer_,
+      avail_source = paste0("r59_", .data$avail_source)
+    ) %>%
+    dplyr::select(nfl_gsis_id, availability_status, return_week, avail_source,
+                  injury, avail_detail)
+
+  message(glue("  Live availability (R/59 rules, week {week}): {nrow(out)} players | ",
+               "out for season {sum(out$availability_status == 'out_for_season')}, ",
+               "out this week {sum(out$availability_status == 'out_week')}, ",
+               "questionable {sum(out$injury %in% 'Q')}"))
+  out
 }
 
 # ==============================================================================
